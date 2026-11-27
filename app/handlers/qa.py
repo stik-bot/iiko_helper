@@ -1,8 +1,9 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import html
 import logging
+from pathlib import Path
 from uuid import uuid4
 
 from aiogram import F, Router
@@ -11,7 +12,7 @@ from aiogram.types import Message
 from app.config import Settings
 from app.knowledge_base import KnowledgeBase
 from app.services.gemini_service import GeminiQuotaError, GeminiService
-from app.services.payment_access import PaymentAccessService
+from app.services.payment_access import PaymentAccessService, ReceiptAlreadyUsedError
 
 
 logger = logging.getLogger(__name__)
@@ -22,7 +23,7 @@ TELEGRAM_MESSAGE_LIMIT = 4000
 async def send_long_answer(message: Message, text: str) -> None:
     normalized = (text or "").strip()
     if not normalized:
-        await message.answer("РќРµ РїРѕР»СѓС‡РёР»РѕСЃСЊ СЃС„РѕСЂРјРёСЂРѕРІР°С‚СЊ РѕС‚РІРµС‚.")
+        await message.answer("Не получилось сформировать ответ.")
         return
 
     remainder = normalized
@@ -53,12 +54,13 @@ async def try_issue_payment_code(
     gemini_service: GeminiService,
     receipt_kind: str,
     receipt_file_id: str,
-    receipt_path,
+    receipt_file_unique_id: str,
+    receipt_path: Path,
 ) -> bool:
     if not await payment_access_service.is_awaiting_receipt(message.from_user.id):
         return False
 
-    await message.answer("Р§РµРє РїРѕР»СѓС‡РµРЅ. РџСЂРѕРІРµСЂСЏСЋ СЃСѓРјРјСѓ Рё СЃС‚Р°С‚СѓСЃ РѕРїР»Р°С‚С‹...")
+    await message.answer("Квитанция получена. Проверяю получателя, сумму, дату и статус перевода…")
     try:
         validation = await gemini_service.validate_payment_receipt(
             receipt_path,
@@ -69,38 +71,39 @@ async def try_issue_payment_code(
     except GeminiQuotaError as exc:
         logger.warning("Gemini quota exceeded while validating payment receipt: %s", exc)
         await message.answer(
-            "РЎРµР№С‡Р°СЃ РЅРµ РјРѕРіСѓ РїСЂРѕРІРµСЂРёС‚СЊ С‡РµРє РёР·-Р·Р° РІСЂРµРјРµРЅРЅРѕРіРѕ Р»РёРјРёС‚Р° Gemini. РљРѕРґ РЅРµ РІС‹РґР°РЅ.\n\n"
-            "РћС‚РїСЂР°РІСЊС‚Рµ С‡РµРє РµС‰Рµ СЂР°Р· С‡СѓС‚СЊ РїРѕР·Р¶Рµ."
+            "Сейчас не могу проверить чек из-за временного лимита Gemini. Код не выдан.\n\n"
+            "Отправьте чек еще раз чуть позже."
         )
         return True
-    except Exception as exc:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception("Failed to validate payment receipt.")
-        await message.answer(
-            "РќРµ СЃРјРѕРі РїСЂРѕРІРµСЂРёС‚СЊ С‡РµРє, РїРѕСЌС‚РѕРјСѓ РєРѕРґ РЅРµ РІС‹РґР°РЅ.\n\n"
-            f"РџСЂРёС‡РёРЅР°: <code>{html.escape(str(exc))}</code>"
-        )
+        await message.answer("Проверка квитанции временно недоступна. Отправьте её ещё раз позже.")
         return True
+    finally:
+        receipt_path.unlink(missing_ok=True)
 
     if not validation.ok:
-        await message.answer(
-            "РљРѕРґ РЅРµ РІС‹РґР°РЅ: С‡РµРє РЅРµ РїСЂРѕС€РµР» РїСЂРѕРІРµСЂРєСѓ.\n\n"
-            f"РџСЂРёС‡РёРЅР°: <code>{html.escape(validation.reason)}</code>\n\n"
-            f"РќСѓР¶РµРЅ С‡РµРє СѓСЃРїРµС€РЅРѕР№ РѕРїР»Р°С‚С‹ РЅР° СЃСѓРјРјСѓ <b>{settings.payment_price_uzs:,} СЃСѓРј</b>. "
-            "РћС‚РїСЂР°РІСЊС‚Рµ РєРѕСЂСЂРµРєС‚РЅС‹Р№ СЃРєСЂРёРЅС€РѕС‚ РёР»Рё С„Р°Р№Р» С‡РµРєР°."
-        )
+        await message.answer(f"{html.escape(validation.reason)} Код активации не выдан.")
         return True
 
-    code = await payment_access_service.issue_access_code(
-        user_id=message.from_user.id,
-        username=message.from_user.username or "",
-        receipt_kind=receipt_kind,
-        receipt_file_id=receipt_file_id,
-        price_uzs=settings.payment_price_uzs,
-    )
+    try:
+        code = await payment_access_service.issue_access_code(
+            user_id=message.from_user.id,
+            username=message.from_user.username or "",
+            receipt_kind=receipt_kind,
+            receipt_file_id=receipt_file_id,
+            receipt_file_unique_id=receipt_file_unique_id,
+            receipt_sha256=validation.receipt_sha256,
+            transaction_reference=validation.transaction_reference,
+            price_uzs=settings.payment_price_uzs,
+        )
+    except ReceiptAlreadyUsedError:
+        await message.answer("По этой операции уже выдан код активации.")
+        return True
     await message.answer(
-        "Р§РµРє РїРѕР»СѓС‡РµРЅ.\n\n"
-        f"Р’Р°С€ РєРѕРґ Р°РєС‚РёРІР°С†РёРё: <code>{html.escape(code)}</code>\n\n"
-        "Р’РµСЂРЅРёС‚РµСЃСЊ РЅР° СЃР°Р№С‚, РѕС‚РєСЂРѕР№С‚Рµ РѕРїР»Р°С‚Сѓ, РІСЃС‚Р°РІСЊС‚Рµ СЌС‚РѕС‚ РєРѕРґ Рё Р°РєС‚РёРІРёСЂСѓР№С‚Рµ РґРѕСЃС‚СѓРї РЅР° 30 РґРЅРµР№."
+        "Квитанция прошла проверку.\n\n"
+        f"Ваш код активации: <code>{html.escape(code)}</code>\n\n"
+        "Вернитесь на сайт, откройте оплату, вставьте этот код и активируйте доступ на 30 дней."
     )
     return True
 
@@ -124,11 +127,12 @@ async def photo_question_handler(
         gemini_service=gemini_service,
         receipt_kind="photo",
         receipt_file_id=photo.file_id,
+        receipt_file_unique_id=photo.file_unique_id,
         receipt_path=target_path,
     ):
         return
 
-    await message.answer("РЎРјРѕС‚СЂСЋ С„РѕС‚Рѕ Рё СЂР°Р·Р±РёСЂР°СЋ РІРѕРїСЂРѕСЃ...")
+    await message.answer("Смотрю фото и разбираю вопрос...")
     caption = (message.caption or "").strip()
     if caption:
         factual_answer = knowledge_base.answer_from_facts(caption)
@@ -141,14 +145,14 @@ async def photo_question_handler(
             await send_long_answer(message, direct_answer)
             return
 
-    context = knowledge_base.render_context(caption or "РІРѕРїСЂРѕСЃС‹ РїРѕ iiko", limit=10)
+    context = knowledge_base.render_context(caption or "вопросы по iiko", limit=10)
     try:
         answer = await gemini_service.answer_image_question(target_path, caption, context)
     except GeminiQuotaError as exc:
         logger.warning("Gemini quota exceeded for image question: %s", exc)
         if exc.retry_after_seconds and exc.retry_after_seconds <= 90:
             await message.answer(
-                f"Р›РёРјРёС‚ Gemini РІСЂРµРјРµРЅРЅРѕ РёСЃС‡РµСЂРїР°РЅ. РџРѕРґРѕР¶РґСѓ РѕРєРѕР»Рѕ {exc.retry_after_seconds} СЃРµРє. Рё РїРѕРїСЂРѕР±СѓСЋ РѕР±СЂР°Р±РѕС‚Р°С‚СЊ С„РѕС‚Рѕ РµС‰С‘ СЂР°Р·."
+                f"Лимит Gemini временно исчерпан. Подожду около {exc.retry_after_seconds} сек. и попробую обработать фото ещё раз."
             )
             await asyncio.sleep(exc.retry_after_seconds + 1)
             try:
@@ -156,28 +160,28 @@ async def photo_question_handler(
             except GeminiQuotaError as retry_exc:
                 logger.warning("Gemini quota still exceeded after retry: %s", retry_exc)
                 await message.answer(
-                    "РџРѕРІС‚РѕСЂРЅР°СЏ РїРѕРїС‹С‚РєР° С‚РѕР¶Рµ СѓРїС‘СЂР»Р°СЃСЊ РІ Р»РёРјРёС‚ Gemini.\n\n"
-                    "РџРѕРїСЂРѕР±СѓР№С‚Рµ РїРѕР·Р¶Рµ РёР»Рё РѕС‚РїСЂР°РІСЊС‚Рµ РІРѕРїСЂРѕСЃ РїРѕ С„РѕС‚Рѕ С‚РµРєСЃС‚РѕРј.\n\n"
-                    f"РџСЂРёС‡РёРЅР°: <code>{html.escape(str(retry_exc))}</code>"
+                    "Повторная попытка тоже упёрлась в лимит Gemini.\n\n"
+                    "Попробуйте позже или отправьте вопрос по фото текстом.\n\n"
+                    f"Причина: <code>{html.escape(str(retry_exc))}</code>"
                 )
                 return
             except Exception as retry_exc:  # noqa: BLE001
                 logger.exception("Failed to answer image question after retry.")
                 await message.answer(
-                    "РќРµ СЃРјРѕРі РѕР±СЂР°Р±РѕС‚Р°С‚СЊ С„РѕС‚Рѕ РїРѕСЃР»Рµ РїРѕРІС‚РѕСЂРЅРѕР№ РїРѕРїС‹С‚РєРё.\n\n"
-                    f"РџСЂРёС‡РёРЅР°: <code>{html.escape(str(retry_exc))}</code>"
+                    "Не смог обработать фото после повторной попытки.\n\n"
+                    f"Причина: <code>{html.escape(str(retry_exc))}</code>"
                 )
                 return
         else:
             await message.answer(
-                "РЎРµР№С‡Р°СЃ Р»РёРјРёС‚ Gemini РІСЂРµРјРµРЅРЅРѕ РёСЃС‡РµСЂРїР°РЅ, РїРѕСЌС‚РѕРјСѓ С„РѕС‚Рѕ РЅРµ СѓРґР°Р»РѕСЃСЊ СЂР°Р·РѕР±СЂР°С‚СЊ.\n\n"
-                "РџРѕРїСЂРѕР±СѓР№С‚Рµ РїРѕР·Р¶Рµ РёР»Рё РѕС‚РїСЂР°РІСЊС‚Рµ РІРѕРїСЂРѕСЃ РїРѕ С„РѕС‚Рѕ С‚РµРєСЃС‚РѕРј.\n\n"
-                f"РџСЂРёС‡РёРЅР°: <code>{html.escape(str(exc))}</code>"
+                "Сейчас лимит Gemini временно исчерпан, поэтому фото не удалось разобрать.\n\n"
+                "Попробуйте позже или отправьте вопрос по фото текстом.\n\n"
+                f"Причина: <code>{html.escape(str(exc))}</code>"
             )
             return
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to answer image question.")
-        await message.answer(f"РќРµ СЃРјРѕРі РѕР±СЂР°Р±РѕС‚Р°С‚СЊ С„РѕС‚Рѕ.\n\nРџСЂРёС‡РёРЅР°: <code>{html.escape(str(exc))}</code>")
+        await message.answer(f"Не смог обработать фото.\n\nПричина: <code>{html.escape(str(exc))}</code>")
         return
 
     await send_long_answer(message, answer)
@@ -202,10 +206,11 @@ async def document_handler(
         gemini_service=gemini_service,
         receipt_kind="document",
         receipt_file_id=message.document.file_id,
+        receipt_file_unique_id=message.document.file_unique_id,
         receipt_path=target_path,
     ):
         return
-    await message.answer("Р”РѕРєСѓРјРµРЅС‚ РїРѕР»СѓС‡РµРЅ. Р”Р»СЏ РѕРїР»Р°С‚С‹ РёСЃРїРѕР»СЊР·СѓР№С‚Рµ /pay, РґР»СЏ РІРѕРїСЂРѕСЃРѕРІ РѕС‚РїСЂР°РІСЊС‚Рµ С‚РµРєСЃС‚ РёР»Рё С„РѕС‚Рѕ.")
+    await message.answer("Документ получен. Для оплаты используйте /pay, для вопросов отправьте текст или фото.")
 
 
 @router.message(F.text & ~F.via_bot)
@@ -216,7 +221,7 @@ async def text_question_handler(
     payment_access_service: PaymentAccessService,
 ) -> None:
     if await payment_access_service.is_awaiting_receipt(message.from_user.id):
-        await message.answer("РЇ Р¶РґСѓ РѕС‚ РІР°СЃ С„РёСЃРєР°Р»СЊРЅС‹Р№ С‡РµРє. РћС‚РїСЂР°РІСЊС‚Рµ РµРіРѕ С„РѕС‚Рѕ РёР»Рё С„Р°Р№Р»РѕРј, Рё СЏ РІС‹РґР°Рј РєРѕРґ Р°РєС‚РёРІР°С†РёРё.")
+        await message.answer("Отправьте квитанцию о переводе фото или файлом. Я проверю её перед выдачей кода.")
         return
 
     question = (message.text or "").strip()
@@ -239,13 +244,13 @@ async def text_question_handler(
     except GeminiQuotaError as exc:
         logger.warning("Gemini quota exceeded for text question: %s", exc)
         await message.answer(
-            "РЎРµР№С‡Р°СЃ Р»РёРјРёС‚ Gemini РІСЂРµРјРµРЅРЅРѕ РёСЃС‡РµСЂРїР°РЅ. РџРѕРїСЂРѕР±СѓР№С‚Рµ РѕС‚РїСЂР°РІРёС‚СЊ РІРѕРїСЂРѕСЃ С‡СѓС‚СЊ РїРѕР·Р¶Рµ.\n\n"
-            f"РџСЂРёС‡РёРЅР°: <code>{html.escape(str(exc))}</code>"
+            "Сейчас лимит Gemini временно исчерпан. Попробуйте отправить вопрос чуть позже.\n\n"
+            f"Причина: <code>{html.escape(str(exc))}</code>"
         )
         return
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to answer text question.")
-        await message.answer(f"РќРµ СЃРјРѕРі РѕС‚РІРµС‚РёС‚СЊ РЅР° РІРѕРїСЂРѕСЃ.\n\nРџСЂРёС‡РёРЅР°: <code>{html.escape(str(exc))}</code>")
+        await message.answer(f"Не смог ответить на вопрос.\n\nПричина: <code>{html.escape(str(exc))}</code>")
         return
 
     await send_long_answer(message, answer)

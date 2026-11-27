@@ -19,6 +19,10 @@ class ActivationResult:
     message: str = ""
 
 
+class ReceiptAlreadyUsedError(ValueError):
+    pass
+
+
 class PaymentAccessService:
     def __init__(self, storage_dir: Path) -> None:
         self.storage_dir = storage_dir
@@ -30,11 +34,9 @@ class PaymentAccessService:
         return {"awaiting_receipt": {}, "codes": {}}
 
     def _load_state(self) -> dict:
-        if not self._state_path.exists():
-            return self._default_state()
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
-        except Exception:
+        except FileNotFoundError:
             return self._default_state()
         state = self._default_state()
         state["awaiting_receipt"] = raw.get("awaiting_receipt", {}) or {}
@@ -42,7 +44,9 @@ class PaymentAccessService:
         return state
 
     def _save_state(self, state: dict) -> None:
-        self._state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path = self._state_path.with_suffix(".tmp")
+        temporary_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path.replace(self._state_path)
 
     async def mark_awaiting_receipt(self, user_id: int) -> None:
         async with self._lock:
@@ -69,16 +73,32 @@ class PaymentAccessService:
         receipt_kind: str,
         receipt_file_id: str,
         price_uzs: int,
+        receipt_file_unique_id: str = "",
+        receipt_sha256: str = "",
+        transaction_reference: str = "",
     ) -> str:
         async with self._lock:
             state = self._load_state()
+            receipt_keys = {
+                "receipt_file_id": receipt_file_id,
+                "receipt_file_unique_id": receipt_file_unique_id,
+                "receipt_sha256": receipt_sha256,
+                "transaction_reference": transaction_reference,
+            }
+            for code, item in state["codes"].items():
+                if any(value and item.get(key) == value for key, value in receipt_keys.items()):
+                    if item.get("user_id") == user_id and not item.get("used"):
+                        state["awaiting_receipt"].pop(str(user_id), None)
+                        self._save_state(state)
+                        return code
+                    raise ReceiptAlreadyUsedError
             state["awaiting_receipt"].pop(str(user_id), None)
             code = await self._generate_unique_code(state)
             state["codes"][code] = {
                 "user_id": user_id,
                 "username": username,
                 "receipt_kind": receipt_kind,
-                "receipt_file_id": receipt_file_id,
+                **receipt_keys,
                 "price_uzs": price_uzs,
                 "created_at": utc_now().isoformat(),
                 "activated_at": "",

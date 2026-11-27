@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DEFAULT_PAYMENT_PRICE_UZS = 100_000
+DEFAULT_PAYMENT_PRICE_UZS = 200_000
 
 
 @dataclass(slots=True)

@@ -6,7 +6,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from app.services.payment_access import PaymentAccessService
+from app.services.payment_access import PaymentAccessService, ReceiptAlreadyUsedError
 
 
 TEST_TMP = Path.cwd() / ".test_tmp"
@@ -59,6 +59,31 @@ class PaymentAccessServiceTests(unittest.TestCase):
         result = self.run_async(self.service.activate_code("VV-NOTFOUND"))
 
         self.assertFalse(result.ok)
+
+    def test_receipt_cannot_issue_multiple_codes(self) -> None:
+        async def scenario() -> None:
+            receipt = dict(
+                username="buyer",
+                receipt_kind="photo",
+                receipt_file_id="first-file",
+                receipt_file_unique_id="stable-file",
+                receipt_sha256="first-hash",
+                transaction_reference="TRANSFER123",
+                price_uzs=200_000,
+            )
+            code = await self.service.issue_access_code(user_id=123, **receipt)
+            self.assertEqual(code, await self.service.issue_access_code(user_id=123, **receipt))
+            other_copy = dict(receipt, receipt_file_id="new-file", receipt_file_unique_id="new-stable-file",
+                              receipt_sha256="new-hash")
+            with self.assertRaises(ReceiptAlreadyUsedError):
+                await self.service.issue_access_code(user_id=456, **other_copy)
+
+            self.assertTrue((await self.service.activate_code(code)).ok)
+            reopened = PaymentAccessService(self.root)
+            with self.assertRaises(ReceiptAlreadyUsedError):
+                await reopened.issue_access_code(user_id=123, **receipt)
+
+        self.run_async(scenario())
 
 
 if __name__ == "__main__":
