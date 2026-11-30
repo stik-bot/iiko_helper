@@ -60,7 +60,9 @@ class PostgresAdapterTests(unittest.TestCase):
         driver.connect = connect if connect is not None else Mock(side_effect=lambda **_: FakeConnection())
         conninfo = ModuleType("psycopg.conninfo")
         conninfo.conninfo_to_dict = Mock(return_value=dict(PARAMS if params is None else params))
-        patcher = patch.dict(sys.modules, {"psycopg": driver, "psycopg.conninfo": conninfo})
+        certifi = ModuleType("certifi")
+        certifi.where = lambda: "/fixture/trusted-ca.pem"
+        patcher = patch.dict(sys.modules, {"psycopg": driver, "psycopg.conninfo": conninfo, "certifi": certifi})
         patcher.start()
         self.addCleanup(patcher.stop)
         return driver
@@ -115,7 +117,8 @@ class PostgresAdapterTests(unittest.TestCase):
         default, neon = (call.kwargs for call in driver.connect.call_args_list)
         self.assertNotIn("sslrootcert", default)
         self.assertEqual(neon["host"], NEON_HOST)
-        self.assertEqual(neon["sslrootcert"], "system")
+        self.assertEqual(neon["sslrootcert"], "/fixture/trusted-ca.pem")
+        self.assertEqual(neon["channel_binding"], "require")
         self.assertEqual(neon["sslmode"], "verify-full")
         self.assertEqual(neon["sslsni"], "1")
         probes = [(sql, args) for sql, args in db.calls if "has_schema_privilege" in sql]
@@ -163,6 +166,7 @@ class PostgresAdapterTests(unittest.TestCase):
         self.install_driver(connect=Mock(side_effect=DriverError(TEST_DSN)))
         with self.assertRaises(VoucherStoreUnavailable) as error:
             PostgresReserveIssuer(TEST_DSN, TEST_SECRET)
+        self.assertEqual(str(error.exception), "PostgreSQL voucher storage unavailable (connect)")
         self.assertNotIn(TEST_DSN, str(error.exception))
         self.assertTrue(error.exception.__suppress_context__)
         for override in ({"sslmode": "require"}, {"host": "a,b"}, {"host": "/socket"},

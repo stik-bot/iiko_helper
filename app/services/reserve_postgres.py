@@ -57,6 +57,12 @@ class PostgresReserveIssuer(VoucherService):
             self._parameters = read_parameters(dsn, conninfo_to_dict, mode=mode)
             if mode == "neon" and psycopg.pq.version() < 160000:
                 raise VoucherStoreUnavailable("Neon voucher storage requires system CA support in libpq")
+            if mode == "neon":
+                # Use an explicit public trust bundle: the bundled libpq/OpenSSL
+                # may look outside the host's system certificate directory.
+                import certifi
+                self._parameters["sslrootcert"] = certifi.where()
+                self._parameters["channel_binding"] = "require"
         except (ImportError, ValueError):
             raise VoucherStoreUnavailable("PostgreSQL voucher configuration or driver unavailable") from None
         except VoucherStoreUnavailable:
@@ -90,11 +96,13 @@ class PostgresReserveIssuer(VoucherService):
 
     @contextmanager
     def _transaction(self):
+        stage = "connect"
         try:
             with self._connect(**(self._parameters | {
                 "sslmode": "verify-full", "gssencmode": "disable", "ssl_min_protocol_version": "TLSv1.2",
                 "connect_timeout": 5, "target_session_attrs": "read-write",
             })) as connection:
+                stage = "transaction"
                 connection.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 connection.execute("SET LOCAL statement_timeout = '3500ms'")
                 connection.execute("SET LOCAL lock_timeout = '1500ms'")
@@ -107,7 +115,8 @@ class PostgresReserveIssuer(VoucherService):
                 ).fetchone()
                 if version != (1,):
                     raise VoucherStoreUnavailable("PostgreSQL voucher schema unavailable")
+                stage = "query"
                 yield PostgresQueries(connection)
         except (self._db_error, OSError):
             # Driver diagnostics can embed DSNs, hosts and secret material.
-            raise VoucherStoreUnavailable("PostgreSQL voucher storage unavailable") from None
+            raise VoucherStoreUnavailable(f"PostgreSQL voucher storage unavailable ({stage})") from None

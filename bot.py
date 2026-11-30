@@ -124,8 +124,20 @@ def build_webhook_handler(bot: Bot, dispatcher: Dispatcher, settings: Settings) 
             issuer = PostgresReserveIssuer(
                 settings.payment_reserve_dsn, totp_secret, mode=settings.payment_reserve_db_mode,
             )
-        except VoucherStoreUnavailable:
-            logging.getLogger(__name__).warning("Administrator vouchers disabled: PostgreSQL storage unavailable.")
+        except VoucherStoreUnavailable as exc:
+            # Only classify known application diagnostics. Never log driver text or config.
+            reason = {
+                "PostgreSQL voucher storage unavailable (connect)": "connect",
+                "PostgreSQL voucher storage unavailable (transaction)": "transaction",
+                "PostgreSQL voucher storage unavailable (query)": "query",
+                "PostgreSQL voucher schema unavailable": "schema_version",
+                "Persistent PostgreSQL voucher schema or privileges unavailable": "schema_privileges",
+            }.get(str(exc), "configuration_or_driver")
+            logging.getLogger(__name__).warning(
+                "Administrator vouchers disabled: PostgreSQL storage unavailable (%s).", reason,
+            )
+        else:
+            logging.getLogger(__name__).info("Administrator voucher storage ready.")
     return ReserveWebhookHandler(
         dispatcher=dispatcher, bot=bot, secret_token=secret,
         reserve_issuer=issuer,

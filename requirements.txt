@@ -5,3 +5,4 @@ requests==2.32.5
 beautifulsoup4==4.12.3
 tzdata==2026.6
 psycopg[binary]>=3.2,<4
+certifi
