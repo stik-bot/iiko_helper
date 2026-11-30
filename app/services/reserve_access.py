@@ -1,26 +1,53 @@
-"""Closed reserve issuance. No public request registration or redemption."""
+"""Local administrator voucher state. Secrets and voucher plaintext aren't persisted."""
 from __future__ import annotations
 
-from contextlib import closing
+import base64
+import binascii
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 import hashlib
+import hmac
 from pathlib import Path
 import re
 import secrets
 import sqlite3
 from time import time
-from typing import Callable
 
 
-REQUEST_SECONDS = 30 * 60
-CODE_SECONDS = 10 * 60
-ISSUE_COOLDOWN = 30
-GRANT_DAYS = 30
-REQUEST_ID = re.compile(r"[0-9a-f]{24}")
+SESSION_SECONDS = 120
+VOUCHER_SECONDS = 600
+VOUCHER_PREFIX = "AV-"
+MAX_SESSIONS = 64
+MAX_TRIES = 3
+ATTEMPT_WINDOW = 300
+MAX_GLOBAL_TRIES = 12
+MAX_VOUCHERS_PER_HOUR = 4
+TOTP_STEP = 30
+OTP = re.compile(r"[0-9]{6}")
+VOUCHER = re.compile(r"AV-[0-9A-F]{32}")
+
+
+def decode_secret(value: str) -> bytes | None:
+    value = value.strip().upper().rstrip("=")
+    if not re.fullmatch(r"[A-Z2-7]{32,128}", value):
+        return None
+    try:
+        secret = base64.b32decode(value + "=" * (-len(value) % 8))
+    except (ValueError, binascii.Error):
+        return None
+    return secret if len(secret) >= 20 else None
+
+
+def totp_at_step(secret: bytes, step: int) -> str:
+    mac = hmac.digest(secret, step.to_bytes(8, "big"), "sha1")
+    offset = mac[-1] & 15
+    truncated = int.from_bytes(mac[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{truncated % 1_000_000:06d}"
 
 
 def fingerprint(value: str) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,48 +57,94 @@ class Issuance:
 
 
 class ReserveIssuer:
-    def __init__(self, path: Path, clock: Callable[[], float] = time) -> None:
+    def __init__(self, path: Path, secret: bytes, clock=time) -> None:
         self.path = path
+        self._secret = secret
         self.clock = clock
         with closing(sqlite3.connect(path)) as conn, conn:
-            conn.execute("""CREATE TABLE IF NOT EXISTS reserve_requests (
-                id TEXT PRIMARY KEY,
-                subject_hash TEXT NOT NULL,
-                expires_at INTEGER NOT NULL,
-                issue_update_id INTEGER UNIQUE,
-                issued_at INTEGER,
-                code_hash TEXT UNIQUE,
-                code_expires_at INTEGER,
-                grant_days INTEGER
-            )""")
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS admin_sessions (
+                    chat INTEGER, sender INTEGER, expires INTEGER NOT NULL, tries INTEGER NOT NULL,
+                    PRIMARY KEY (chat,sender)
+                );
+                CREATE TABLE IF NOT EXISTS admin_updates (
+                    id INTEGER PRIMARY KEY, seen INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS admin_attempts (attempted INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS admin_totp (id INTEGER PRIMARY KEY CHECK(id=1), high_step INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS admin_vouchers (
+                    digest TEXT PRIMARY KEY, issued INTEGER NOT NULL, expires INTEGER NOT NULL,
+                    redeemed INTEGER, paid_until TEXT
+                );
+            """)
 
-    def register_verified_request(self, verified_subject_id: str) -> str:
-        """Internal interface for a future authenticated request producer."""
-        if not verified_subject_id or len(verified_subject_id) > 256:
-            raise ValueError("Verified subject required")
-        identifier = secrets.token_hex(12)
-        now = int(self.clock())
-        with closing(sqlite3.connect(self.path)) as conn, conn:
-            conn.execute("INSERT INTO reserve_requests(id,subject_hash,expires_at) VALUES(?,?,?)",
-                         (identifier, fingerprint(verified_subject_id), now + REQUEST_SECONDS))
-        return identifier
-
-    def issue(self, request_id: str, update_id: int) -> Issuance:
-        if not REQUEST_ID.fullmatch(request_id) or type(update_id) is not int or update_id < 0:
-            return Issuance("unavailable")
+    @contextmanager
+    def _transaction(self):
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def _remember(self, conn, update_id, now):
+        conn.execute("DELETE FROM admin_updates WHERE seen<=?", (now - 2 * SESSION_SECONDS,))
+        return conn.execute("INSERT OR IGNORE INTO admin_updates VALUES(?,?)", (update_id, now)).rowcount == 1
+
+    def start(self, chat: int, sender: int, update_id: int) -> str:
+        if chat != sender or chat <= 0 or update_id < 0:
+            return "ignored"
+        with self._transaction() as conn:
             now = int(self.clock())
-            if conn.execute("SELECT 1 FROM reserve_requests WHERE issue_update_id=?", (update_id,)).fetchone():
-                return Issuance("duplicate")
-            row = conn.execute("SELECT expires_at,issued_at FROM reserve_requests WHERE id=?", (request_id,)).fetchone()
-            if row is None or row[0] <= now or row[1] is not None:
-                return Issuance("unavailable")
-            if conn.execute("SELECT 1 FROM reserve_requests WHERE issued_at>? LIMIT 1",
-                            (now - ISSUE_COOLDOWN,)).fetchone():
-                return Issuance("cooldown")
-            code = "RV-" + secrets.token_urlsafe(16)
-            conn.execute("""UPDATE reserve_requests SET issue_update_id=?, issued_at=?, code_hash=?,
-                            code_expires_at=?, grant_days=? WHERE id=?""",
-                         (update_id, now, fingerprint(code), min(row[0], now + CODE_SECONDS), GRANT_DAYS, request_id))
+            conn.execute("DELETE FROM admin_sessions WHERE expires<=?", (now,))
+            if conn.execute("SELECT 1 FROM admin_sessions WHERE chat=? AND sender=?", (chat,sender)).fetchone():
+                return "ignored"
+            if conn.execute("SELECT COUNT(*) FROM admin_sessions").fetchone()[0] >= MAX_SESSIONS:
+                return "ignored"
+            if not self._remember(conn, update_id, now):
+                return "ignored"
+            conn.execute("INSERT INTO admin_sessions VALUES(?,?,?,0)", (chat,sender,now + SESSION_SECONDS))
+            return "started"
+
+    def confirm(self, chat: int, sender: int, update_id: int, otp: str) -> Issuance:
+        if chat != sender or chat <= 0 or update_id < 0 or not OTP.fullmatch(otp):
+            return Issuance("ignored")
+        with self._transaction() as conn:
+            now = int(self.clock())
+            session = conn.execute("SELECT expires,tries FROM admin_sessions WHERE chat=? AND sender=?",
+                                   (chat,sender)).fetchone()
+            if not session or session[0] <= now or session[1] >= MAX_TRIES:
+                return Issuance("ignored")
+            conn.execute("DELETE FROM admin_attempts WHERE attempted<=?", (now - ATTEMPT_WINDOW,))
+            if conn.execute("SELECT COUNT(*) FROM admin_attempts").fetchone()[0] >= MAX_GLOBAL_TRIES:
+                return Issuance("ignored")
+            if not self._remember(conn, update_id, now):
+                return Issuance("ignored")
+            conn.execute("INSERT INTO admin_attempts VALUES(?)", (now,))
+            conn.execute("UPDATE admin_sessions SET tries=tries+1 WHERE chat=? AND sender=?", (chat,sender))
+            step = now // TOTP_STEP
+            matching = [i for i in range(max(0, step - 1), step + 2)
+                        if hmac.compare_digest(totp_at_step(self._secret, i), otp)]
+            high = conn.execute("SELECT high_step FROM admin_totp WHERE id=1").fetchone()
+            if not matching or (high and max(matching) <= high[0]):
+                return Issuance("invalid")
+            conn.execute("INSERT OR REPLACE INTO admin_totp VALUES(1,?)", (max(matching),))
+            conn.execute("DELETE FROM admin_vouchers WHERE issued<=?", (now - 86400,))
+            if conn.execute("SELECT COUNT(*) FROM admin_vouchers WHERE issued>?", (now - 3600,)).fetchone()[0] >= MAX_VOUCHERS_PER_HOUR:
+                return Issuance("limited")
+
+            code = VOUCHER_PREFIX + secrets.token_hex(16).upper()
+            conn.execute("DELETE FROM admin_sessions WHERE chat=? AND sender=?", (chat,sender))
+            conn.execute("INSERT INTO admin_vouchers(digest,issued,expires) VALUES(?,?,?)",
+                         (fingerprint(code), now, now + VOUCHER_SECONDS))
         return Issuance("issued", code)
+
+    def redeem(self, code: str) -> str | None:
+        if not VOUCHER.fullmatch(code):
+            return None
+        with self._transaction() as conn:
+            now = int(self.clock())
+            paid_until = (datetime.fromtimestamp(now, UTC) + timedelta(days=30)).isoformat()
+            updated = conn.execute(
+                """UPDATE admin_vouchers SET redeemed=?,paid_until=?
+                   WHERE digest=? AND redeemed IS NULL AND expires>?""",
+                (now,paid_until,fingerprint(code),now),
+            )
+            return paid_until if updated.rowcount == 1 else None

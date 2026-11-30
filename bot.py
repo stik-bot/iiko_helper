@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
+import sqlite3
 
 from aiohttp import ClientSession, web
 from aiogram import Bot, Dispatcher
@@ -13,12 +15,12 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from app.config import Settings, load_settings
 from app.handlers.common import router as common_router
 from app.handlers.qa import router as qa_router
-from app.handlers.reserve import configured_selector, configured_webhook_secret, verified_owner
+from app.handlers.reserve import configured_selector, configured_webhook_secret
 from app.handlers.reserve import router as reserve_router
 from app.knowledge_base import KnowledgeBase
 from app.services.gemini_service import GeminiService
 from app.services.payment_access import PaymentAccessService
-from app.services.reserve_access import ReserveIssuer
+from app.services.reserve_access import VOUCHER_PREFIX, ReserveIssuer, decode_secret
 
 
 def configure_logging(settings: Settings) -> None:
@@ -75,7 +77,18 @@ async def payment_activate_handler(request: web.Request) -> web.Response:
         payload = await request.json()
     except Exception:  # noqa: BLE001
         payload = {}
-    code = str(payload.get("code", "")).strip()
+    code = str(payload.get("code", "")).strip() if isinstance(payload, dict) else ""
+    if code.upper().startswith(VOUCHER_PREFIX):
+        issuer = request.app.get("reserve_issuer")
+        try:
+            paid_until = await asyncio.to_thread(issuer.redeem, code.upper()) if issuer else None
+        except sqlite3.Error:
+            return json_response({"ok": False, "message": "Активация временно недоступна."}, status=503)
+        if not paid_until:
+            return json_response({"ok": False, "message": "Ваучер недействителен или уже использован."}, status=400)
+        response = json_response({"ok": True, "paid_until": paid_until, "message": "Ваучер активирован."})
+        response.headers["Cache-Control"] = "no-store"
+        return response
     result = await service.activate_code(code)
     if not result.ok:
         return json_response({"ok": False, "message": result.message}, status=400)
@@ -104,13 +117,14 @@ class ReserveWebhookHandler(SimpleRequestHandler):
 
 def build_webhook_handler(bot: Bot, dispatcher: Dispatcher, settings: Settings) -> SimpleRequestHandler:
     secret = configured_webhook_secret(settings)
-    owner = verified_owner(settings)
+    totp_secret = decode_secret(settings.payment_reserve_totp_secret)
+    path = Path(settings.payment_reserve_db_path)
     issuer = None
-    if secret and owner is not None and configured_selector(settings):
-        issuer = ReserveIssuer(settings.storage_dir / "reserve_issuance.sqlite3")
+    if secret and totp_secret and configured_selector(settings) and path.is_absolute():
+        issuer = ReserveIssuer(path, totp_secret)
     return ReserveWebhookHandler(
         dispatcher=dispatcher, bot=bot, secret_token=secret if issuer is not None else None,
-        reserve_owner=owner if issuer is not None else None, reserve_issuer=issuer,
+        reserve_issuer=issuer,
     )
 
 
@@ -171,6 +185,8 @@ async def run_render_service(settings: Settings) -> None:
     app["payment_access_service"] = payment_access_service
 
     webhook_handler = build_webhook_handler(bot, dispatcher, settings)
+    if webhook_handler.data['reserve_issuer'] is not None:
+        app['reserve_issuer'] = webhook_handler.data['reserve_issuer']
     webhook_handler.register(app, path=settings.webhook_path)
     setup_application(app, dispatcher, bot=bot)
 

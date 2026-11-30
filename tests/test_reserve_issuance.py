@@ -1,8 +1,9 @@
-"""Offline reserve issuance regression with the actual aiogram webhook route."""
+"""Offline tests for the actual dispatcher, webhook check and activation handler."""
 import asyncio
+import base64
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNNER = None
 TEST_SELECTOR = "fixture_activation"
 TEST_SECRET = "fixture-webhook-proof-invalid-in-production"
-TEST_OWNER = 8011
+RFC_TEST_KEY = b"12345678901234567890"
 TEST_BOT_TOKEN = "123456:synthetic-bot-token-for-offline-tests"
 
 
@@ -71,10 +72,12 @@ class ReserveTests(unittest.TestCase):
             webhook_base_url="https://bot.example.com", webhook_path="/telegram/webhook",
             payment_card_number="test-card", payment_price_uzs=100, payment_owner_name="Fixture",
             payment_bot_username="fixture_bot", payment_site_url="https://site.example.com",
-            payment_reserve_selector=TEST_SELECTOR, payment_reserve_owner_id=str(TEST_OWNER),
+            payment_reserve_selector=TEST_SELECTOR,
+            payment_reserve_totp_secret=base64.b32encode(RFC_TEST_KEY).decode(),
             telegram_webhook_secret=TEST_SECRET,
         )
-        cls.module, cls.settings, cls.session_type = bot, settings, TestSession
+        cls.module, cls.settings = bot, settings
+        # The object deliberately offers no model methods. Any dispatch to Gemini fails the test.
         with patch.object(bot, "GeminiService", lambda *_: object()):
             cls.bot, cls.dispatcher, cls.legacy = bot.build_dispatcher(settings)
         cls.bot.session = TestSession()
@@ -82,28 +85,39 @@ class ReserveTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="vedavector-reserve-case-")
         self.addCleanup(temp.cleanup)
-        self.settings = replace(type(self).settings, storage_dir=Path(temp.name))
+        db = Path(temp.name) / "synthetic-reserve.sqlite3"
+        self.settings = replace(type(self).settings, storage_dir=db.parent, payment_reserve_db_path=str(db))
         self.bot.session.calls.clear()
         self.webhook = self.module.build_webhook_handler(self.bot, self.dispatcher, self.settings)
         self.webhook.handle_in_background = False
         self.issuer = self.webhook.data["reserve_issuer"]
-        self.now = 20000
+        self.now = 20010
         self.issuer.clock = lambda: self.now
+        self.sequence = 100
 
-    def payload(self, request, *, sender=TEST_OWNER, chat=None, kind="private", update=100, offset=0):
+    def payload(self, text, *, sender=8011, chat=None, kind="private", update=None, offset=0, **fields):
+        self.sequence += 1
         date = int(datetime.now(UTC).timestamp()) + offset
+        update = self.sequence if update is None else update
         return {
             "update_id": update,
             "message": {
                 "message_id": update, "date": date,
                 "chat": {"id": sender if chat is None else chat, "type": kind},
                 "from": {"id": sender, "is_bot": False, "first_name": "Fixture"},
-                "text": "/" + TEST_SELECTOR + " " + request,
+                "text": text, **fields,
             },
         }
 
     def receive(self, payload, secret=TEST_SECRET, handler=None):
         return run((handler or self.webhook).handle(WebRequest(payload, secret)))
+
+    def start_chat(self, **kwargs):
+        return self.receive(self.payload("/" + TEST_SELECTOR, **kwargs))
+
+    def otp(self):
+        from app.services.reserve_access import TOTP_STEP, totp_at_step
+        return totp_at_step(RFC_TEST_KEY, self.now // TOTP_STEP)
 
     def messages(self):
         return [call for call in self.bot.session.calls if call.__api_method__ == "sendMessage"]
@@ -112,104 +126,174 @@ class ReserveTests(unittest.TestCase):
         with closing(sqlite3.connect(self.issuer.path)) as conn:
             return conn.execute(sql).fetchall()
 
-    def test_webhook_rejects_before_reading_and_config_is_used_at_registration(self):
-        req = WebRequest({}, "incorrect")
-        self.assertEqual(run(self.webhook.handle(req)).status, 401)
-        self.assertEqual(req.reads, 0)
-        missing = WebRequest({}, "")
-        self.assertEqual(run(self.webhook.handle(missing)).status, 401)
-        self.assertEqual(missing.reads, 0)
-        malformed = WebRequest({}, chr(255))
-        self.assertEqual(run(self.webhook.handle(malformed)).status, 401)
-        self.assertEqual(malformed.reads, 0)
+    def voucher(self):
+        return re.search(r"<code>(AV-[A-F0-9]{32})</code>", self.messages()[-1].text).group(1)
+
+    def test_webhook_rejects_untrusted_input_before_json(self):
+        for secret in ("incorrect", "", chr(255)):
+            request = WebRequest(self.payload("/" + TEST_SELECTOR), secret)
+            self.assertEqual(run(self.webhook.handle(request)).status, 401)
+            self.assertEqual(request.reads, 0)
+        self.assertEqual(self.messages(), [])
         run(self.module.on_webhook_startup(self.bot, self.settings, self.webhook.secret_token))
         registered = self.bot.session.calls[-1]
         self.assertEqual(registered.__api_method__, "setWebhook")
         self.assertEqual(registered.secret_token, TEST_SECRET)
 
-    def test_only_private_owner_receives_once_and_code_is_hashed(self):
-        from app.services.reserve_access import fingerprint
+    def test_rfc_vector_private_sessions_and_global_totp_replay(self):
+        from app.services.reserve_access import ReserveIssuer, fingerprint, totp_at_step
 
-        request = self.issuer.register_verified_request("verified-subject-fixture")
-        for payload in (
-            self.payload(request, sender=999),
-            self.payload(request, chat=-30, kind="group"),
-            self.payload(request, chat=TEST_OWNER + 1),
-            self.payload(request, offset=-200),
-        ):
-            self.assertEqual(self.receive(payload).status, 200)
-        self.assertEqual(self.messages(), [])
-        self.assertEqual(self.read_db("SELECT issue_update_id FROM reserve_requests"), [(None,)])
-        event = self.payload(request)
-        self.assertEqual(self.receive(event).status, 200)
-        self.assertEqual(self.receive(event).status, 200)
-        sent, = self.messages()
-        self.assertEqual(sent.chat_id, TEST_OWNER)
-        code = re.search(r"<code>(RV-[A-Za-z0-9_-]+)</code>", sent.text).group(1)
-        self.assertEqual(self.read_db("SELECT code_hash,grant_days,code_expires_at FROM reserve_requests"),
-                         [(fingerprint(code), 30, self.now + 600)])
+        self.assertEqual(totp_at_step(RFC_TEST_KEY, 59 // 30), "287082")
+        self.start_chat()
+        self.receive(self.payload(self.otp(), sender=8022))
+        self.receive(self.payload(self.otp(), sender=8011, chat=8022))
+        self.assertEqual(len(self.messages()), 1)
+        self.start_chat(sender=8022)
+        self.assertEqual(len(self.messages()), 2)
+        code_event = self.payload(self.otp())
+        self.receive(code_event)
+        code = self.voucher()
+        self.assertEqual(self.messages()[-1].chat_id, 8011)
+        self.receive(code_event)
+        self.assertEqual(len(self.messages()), 3)
+        self.receive(self.payload(self.otp(), sender=8022))
+        self.assertEqual(len(self.messages()), 4)
+        self.assertNotIn("AV-", self.messages()[-1].text)
+        self.assertEqual(self.read_db("SELECT digest,expires FROM admin_vouchers"),
+                         [(fingerprint(code), self.now + 600)])
         self.assertNotIn(code, self.issuer.path.read_bytes().decode("latin1"))
+        self.assertNotIn(self.otp(), [str(row[0]) for row in self.read_db("SELECT high_step FROM admin_totp")])
+        reopened = ReserveIssuer(self.issuer.path, RFC_TEST_KEY, lambda: self.now)
+        self.assertEqual(reopened.confirm(8022, 8022, 800, self.otp()).status, "invalid")
+        self.now += 30
+        self.receive(self.payload(self.otp(), sender=8022))
+        self.assertEqual(self.messages()[-1].chat_id, 8022)
+        self.assertNotEqual(self.voucher(), code)
 
-    def test_default_disabled_polling_and_missing_secret(self):
+    def test_group_forwarded_stale_and_disabled_updates_are_silent(self):
         from aiogram.types import Update
 
-        request = self.issuer.register_verified_request("verified-subject-fixture")
-        payload = self.payload(request)
+        proof = self.otp()
+        self.start_chat(chat=-30, kind="group")
+        self.receive(self.payload(proof, chat=-30, kind="group"))
+        self.start_chat(offset=-121)
+        self.start_chat(forward_origin={
+            "type":"user", "date":int(datetime.now(UTC).timestamp()),
+            "sender_user":{"id":8011,"is_bot":False,"first_name":"Fixture"},
+        })
         for changes in (
             {"telegram_webhook_secret": ""},
-            {"telegram_webhook_secret": "too-short"},
-            {"payment_reserve_owner_id": ""},
+            {"payment_reserve_totp_secret": ""},
+            {"payment_reserve_db_path": ""},
             {"payment_reserve_selector": ""},
         ):
             disabled = self.module.build_webhook_handler(self.bot, self.dispatcher, replace(self.settings, **changes))
             disabled.handle_in_background = False
             self.assertIsNone(disabled.data["reserve_issuer"])
             self.assertIsNone(disabled.secret_token)
-            self.assertEqual(self.receive(payload, handler=disabled).status, 200)
-        update = Update.model_validate(payload, context={"bot": self.bot})
-        run(self.dispatcher.feed_update(self.bot, update))
+            self.receive(self.payload("/" + TEST_SELECTOR), handler=disabled)
+        run(self.dispatcher.feed_update(self.bot, Update.model_validate(
+            self.payload("/" + TEST_SELECTOR), context={"bot":self.bot})))
         self.assertEqual(self.messages(), [])
-        self.assertEqual(self.read_db("SELECT issue_update_id FROM reserve_requests"), [(None,)])
+        self.assertEqual(self.read_db("SELECT COUNT(*) FROM admin_sessions"), [(0,)])
 
-    def test_sqlite_concurrency_cooldown_expiry_and_unrecognized_request(self):
-        from app.services.reserve_access import ISSUE_COOLDOWN, REQUEST_SECONDS, ReserveIssuer
-        second = self.issuer.register_verified_request("subject-two")
-        first = self.issuer.register_verified_request("subject-one")
-        other = ReserveIssuer(self.issuer.path, lambda: self.now)
+    def test_attempt_budget_and_session_expiry(self):
+        from app.services import reserve_access as reserve
 
-        async def concurrent():
-            return await asyncio.gather(
-                asyncio.to_thread(self.issuer.issue, first, 500),
-                asyncio.to_thread(other.issue, first, 501),
-            )
-        self.assertCountEqual([item.status for item in run(concurrent())], ["issued", "unavailable"])
-        self.assertEqual(self.issuer.issue(second, 502).status, "cooldown")
-        self.assertEqual(self.issuer.issue("f" * 24, 503).status, "unavailable")
-        self.now += ISSUE_COOLDOWN
-        self.assertEqual(other.issue(second, 502).status, "issued")
-        expired = self.issuer.register_verified_request("subject-expired")
-        self.now += REQUEST_SECONDS
-        self.assertEqual(other.issue(expired, 504).status, "unavailable")
+        self.start_chat()
+        bad = next(f"{i:06d}" for i in range(10) if f"{i:06d}" not in {
+            reserve.totp_at_step(RFC_TEST_KEY, self.now // 30 + j) for j in (-1, 0, 1)
+        })
+        case = self.payload(bad)
+        self.receive(case)
+        self.receive(case)
+        self.assertEqual(self.read_db("SELECT tries FROM admin_sessions"), [(1,)])
+        for _ in range(2):
+            self.receive(self.payload(bad))
+        self.receive(self.payload(self.otp()))
+        self.assertEqual(self.read_db("SELECT COUNT(*) FROM admin_vouchers"), [(0,)])
+        self.now += reserve.SESSION_SECONDS
+        self.receive(self.payload(self.otp()))
+        self.assertEqual(self.read_db("SELECT COUNT(*) FROM admin_vouchers"), [(0,)])
 
-    def test_public_activation_does_not_accept_reserve_codes(self):
-        self.now += 60
-        request = self.issuer.register_verified_request("verified-subject-fixture")
-        issued = self.issuer.issue(request, 505)
-        public = {"payment_access_service": self.legacy}
-        invalid = WebRequest({"code": issued.code}, "", public)
-        self.assertEqual(run(self.module.payment_activate_handler(invalid)).status, 400)
+    def test_global_attempt_budget_and_voucher_volume(self):
+        from app.services import reserve_access as reserve
 
-        legacy = run(self.legacy.issue_access_code(
+        now = self.now
+        used = 0
+        for chat in range(9000, 9004):
+            self.assertEqual(self.issuer.start(chat, chat, 1000 + chat), "started")
+            candidates = {reserve.totp_at_step(RFC_TEST_KEY, now // 30 + i) for i in (-1, 0, 1)}
+            wrong = next(f"{number:06d}" for number in range(10) if f"{number:06d}" not in candidates)
+            for _ in range(3):
+                used += 1
+                self.assertEqual(self.issuer.confirm(chat, chat, 5000 + used, wrong).status, "invalid")
+        self.assertEqual(used, reserve.MAX_GLOBAL_TRIES)
+        self.assertEqual(self.issuer.start(9100, 9100, 2000), "started")
+        self.assertEqual(self.issuer.confirm(9100, 9100, 6000, self.otp()).status, "ignored")
+
+        self.now += reserve.ATTEMPT_WINDOW + 1
+        for index in range(reserve.MAX_VOUCHERS_PER_HOUR):
+            self.assertEqual(self.issuer.start(9100, 9100, 2100 + index), "started")
+            self.assertEqual(self.issuer.confirm(9100, 9100, 6100 + index, self.otp()).status, "issued")
+            self.now += reserve.TOTP_STEP
+        self.assertEqual(self.issuer.start(9101, 9101, 2300), "started")
+        self.assertEqual(self.issuer.confirm(9101, 9101, 6300, self.otp()).status, "limited")
+        self.assertEqual(self.issuer.confirm(9101, 9101, 6301, self.otp()).status, "invalid")
+
+    def test_help_and_public_commands_never_list_selector_or_voucher(self):
+        with self.assertLogs("aiogram.event", level="INFO") as log:
+            self.start_chat(sender=8011)
+            self.receive(self.payload(self.otp(), sender=8011))
+            voucher = self.voucher()
+            start = len(self.messages())
+            for sender in (8011, 8022):
+                self.receive(self.payload("/help", sender=sender))
+                self.receive(self.payload("/start", sender=sender))
+        public = self.messages()[start:]
+        self.assertEqual(len(public), 4)
+        for message in public:
+            for sensitive in (TEST_SELECTOR, voucher, "AV-", self.otp()):
+                self.assertNotIn(sensitive, message.text)
+                self.assertNotIn(sensitive, "\n".join(log.output))
+        help_answers = [message.text for message in public if "/sources" in message.text]
+        self.assertEqual(len(help_answers), 2)
+        for listing in help_answers:
+            for command in ("/help", "/start", "/sources", "/pay"):
+                self.assertIn(command, listing)
+        self.assertFalse(any(call.__api_method__ == "setMyCommands" for call in self.bot.session.calls))
+
+    def test_atomic_compatible_redeem_expiry_and_legacy_payment(self):
+        self.start_chat()
+        self.receive(self.payload(self.otp()))
+        code = self.voucher()
+        app = {"payment_access_service":self.legacy, "reserve_issuer":self.issuer}
+
+        async def redeem(value):
+            return await self.module.payment_activate_handler(WebRequest({"code":value}, "", app))
+
+        async def both():
+            return await asyncio.gather(redeem(code.lower()), redeem(code))
+
+        responses = run(both())
+        self.assertCountEqual([response.status for response in responses], [200, 400])
+        success = next(response for response in responses if response.status == 200)
+        self.assertEqual(json.loads(success.text)["paid_until"],
+                         (datetime.fromtimestamp(self.now, UTC) + timedelta(days=30)).isoformat())
+        self.assertEqual(success.headers["Cache-Control"], "no-store")
+        self.now += 30
+        self.start_chat(sender=8022)
+        self.receive(self.payload(self.otp(), sender=8022))
+        expiring = self.voucher()
+        self.now += 600
+        self.assertEqual(run(redeem(expiring)).status, 400)
+        self.assertEqual(run(redeem("AV-" + "F" * 32)).status, 400)
+
+        old = run(self.legacy.issue_access_code(
             user_id=900, username="", receipt_kind="synthetic", receipt_file_id="fixture-only", price_uzs=10,
         ))
-        req = WebRequest({"code": legacy}, "", public)
-        supported = run(self.module.payment_activate_handler(req))
-        self.assertEqual(supported.status, 200)
-        result = json.loads(supported.text)
-        self.assertTrue(result["ok"])
-        paid_until = datetime.fromisoformat(result["paid_until"])
-        self.assertIn((paid_until - datetime.now(UTC)).days, (29, 30))
-        self.assertEqual(run(self.module.payment_activate_handler(req)).status, 400)
+        self.assertEqual(run(redeem(old)).status, 200)
+        self.assertEqual(run(redeem(old)).status, 400)
 
 
 if __name__ == "__main__":
@@ -226,7 +310,6 @@ if __name__ == "__main__":
                 raise AssertionError("Network is prohibited for offline reserve tests")
         sys.addaudithook(guard)
         import dotenv
-        # The fixture does not need or import the model SDK.
         gemini = ModuleType("app.services.gemini_service")
         gemini.GeminiQuotaError = RuntimeError
         gemini.GeminiService = object

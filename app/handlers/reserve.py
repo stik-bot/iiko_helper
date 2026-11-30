@@ -1,4 +1,4 @@
-"""Reserve commands are consumed privately and enabled only on a verified webhook."""
+"""Administrator voucher commands are consumed only in the private Telegram flow."""
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message, Update
 
 from app.config import Settings
-from app.services.reserve_access import ReserveIssuer
+from app.services.reserve_access import OTP, ReserveIssuer
 
 
 router = Router(name="authorized-reserve")
@@ -27,60 +27,54 @@ def configured_selector(settings: Settings) -> str | None:
     return None
 
 
-def verified_owner(settings: Settings) -> int | None:
-    value = settings.payment_reserve_owner_id
-    if re.fullmatch(r"[1-9][0-9]{0,15}", value) and int(value) < 2**52:
-        return int(value)
-    return None
-
-
 def configured_webhook_secret(settings: Settings) -> str | None:
     raw = settings.telegram_webhook_secret
     return raw if WEBHOOK_SECRET.fullmatch(raw) else None
 
 
-def reserve_command(message: Message, settings: Settings) -> bool:
+def reserve_message(message: Message, settings: Settings) -> bool:
     selector = configured_selector(settings)
-    if not selector or not message.text:
+    text = (message.text or "").strip()
+    if not selector or not text:
         return False
-    tokens = message.text.split()
-    return bool(tokens and tokens[0].split("@", 1)[0] == "/" + selector)
+    first = text.split(maxsplit=1)[0].split("@", 1)[0]
+    return first == "/" + selector or OTP.fullmatch(text) is not None
 
 
-@router.message(reserve_command)
+@router.message(reserve_message)
 async def reserve_reply(
     message: Message, event_update: Update, settings: Settings,
-    reserve_owner: int | None = None, reserve_issuer: ReserveIssuer | None = None,
+    reserve_issuer: ReserveIssuer | None = None,
 ) -> None:
     sender = message.from_user
-    if (reserve_issuer is None or reserve_owner is None or sender is None or sender.is_bot
-            or message.chat.type != "private" or sender.id != reserve_owner or message.chat.id != reserve_owner
-            or message.forward_origin or message.via_bot or message.sender_chat):
+    if (reserve_issuer is None or sender is None or sender.is_bot or message.chat.type != "private"
+            or message.chat.id != sender.id or message.forward_origin or message.is_automatic_forward
+            or message.via_bot or message.sender_chat):
         return
-    age = (datetime.now(UTC) - message.date).total_seconds()
-    if not 0 <= age <= 120:
+    if not 0 <= (datetime.now(UTC) - message.date).total_seconds() <= 120:
         return
-    tokens = message.text.split()
-    if len(tokens) != 2 or tokens[0] != "/" + (configured_selector(settings) or ""):
-        return
+
+    text = message.text.strip()
+    args = (message.chat.id, sender.id, event_update.update_id)
     try:
-        result = await asyncio.to_thread(reserve_issuer.issue, tokens[1], event_update.update_id)
+        if text == "/" + (configured_selector(settings) or ""):
+            if await asyncio.to_thread(reserve_issuer.start, *args) == "started":
+                await message.answer("Сеанс подтверждения открыт на 2 минуты. Введите текущий код из приложения-аутентификатора.")
+            return
+        if not OTP.fullmatch(text):
+            return
+        result = await asyncio.to_thread(reserve_issuer.confirm, *args, text)
+        if result.status == "issued":
+            await message.answer(
+                f"Административный ваучер: <code>{result.code}</code>\n"
+                "Срок ввода на сайте — 10 минут. Ваучер даёт 30 дней с активации."
+            )
+        elif result.status == "invalid":
+            await message.answer("Подтверждение не принято.")
+        elif result.status == "limited":
+            await message.answer("Выпуск временно ограничен.")
     except sqlite3.Error:
-        await message.answer("Временная ошибка резервного выпуска. Код не подтверждён.")
-        return
-    if result.status == "duplicate":
-        return
-    if result.status == "cooldown":
-        await message.answer("Подождите 30 секунд между выпусками.")
-        return
-    if result.status != "issued":
-        await message.answer("Нет доступной подтверждённой заявки для выпуска.")
-        return
-    try:
-        await message.answer(
-            f"Резервный код для подтверждённой заявки: <code>{result.code}</code>\n"
-            "Срок действия — не более 10 минут."
-        )
+        await message.answer("Резервный выпуск временно недоступен.")
     except TelegramAPIError:
-        # Do not recreate a credential when delivery has an unknown outcome.
+        # An uncertain delivery must not cause the same credential to be sent again.
         return
