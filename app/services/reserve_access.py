@@ -56,37 +56,19 @@ class Issuance:
     code: str = field(default="", repr=False)
 
 
-class ReserveIssuer:
-    def __init__(self, path: Path, secret: bytes, clock=time) -> None:
-        self.path = path
-        self._secret = secret
-        self.clock = clock
-        with closing(sqlite3.connect(path)) as conn, conn:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS admin_sessions (
-                    chat INTEGER, sender INTEGER, expires INTEGER NOT NULL, tries INTEGER NOT NULL,
-                    PRIMARY KEY (chat,sender)
-                );
-                CREATE TABLE IF NOT EXISTS admin_updates (
-                    id INTEGER PRIMARY KEY, seen INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS admin_attempts (attempted INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS admin_totp (id INTEGER PRIMARY KEY CHECK(id=1), high_step INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS admin_vouchers (
-                    digest TEXT PRIMARY KEY, issued INTEGER NOT NULL, expires INTEGER NOT NULL,
-                    redeemed INTEGER, paid_until TEXT
-                );
-            """)
+class VoucherStoreUnavailable(RuntimeError):
+    pass
 
-    @contextmanager
+
+class VoucherService:
+    _secret: bytes
+
     def _transaction(self):
-        with closing(sqlite3.connect(self.path)) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            yield conn
+        raise NotImplementedError
 
     def _remember(self, conn, update_id, now):
         conn.execute("DELETE FROM admin_updates WHERE seen<=?", (now - 2 * SESSION_SECONDS,))
-        return conn.execute("INSERT OR IGNORE INTO admin_updates VALUES(?,?)", (update_id, now)).rowcount == 1
+        return conn.execute("INSERT INTO admin_updates VALUES(?,?) ON CONFLICT(id) DO NOTHING", (update_id, now)).rowcount == 1
 
     def start(self, chat: int, sender: int, update_id: int) -> str:
         if chat != sender or chat <= 0 or update_id < 0:
@@ -125,7 +107,7 @@ class ReserveIssuer:
             high = conn.execute("SELECT high_step FROM admin_totp WHERE id=1").fetchone()
             if not matching or (high and max(matching) <= high[0]):
                 return Issuance("invalid")
-            conn.execute("INSERT OR REPLACE INTO admin_totp VALUES(1,?)", (max(matching),))
+            conn.execute("INSERT INTO admin_totp VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_step=excluded.high_step", (max(matching),))
             conn.execute("DELETE FROM admin_vouchers WHERE issued<=?", (now - 86400,))
             if conn.execute("SELECT COUNT(*) FROM admin_vouchers WHERE issued>?", (now - 3600,)).fetchone()[0] >= MAX_VOUCHERS_PER_HOUR:
                 return Issuance("limited")
@@ -148,3 +130,33 @@ class ReserveIssuer:
                 (now,paid_until,fingerprint(code),now),
             )
             return paid_until if updated.rowcount == 1 else None
+
+
+class ReserveIssuer(VoucherService):
+    """SQLite fixture for tests and local development; not constructed by the running bot."""
+    def __init__(self, path: Path, secret: bytes, clock=time) -> None:
+        self.path = path
+        self._secret = secret
+        self.clock = clock
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS admin_sessions (
+                    chat INTEGER, sender INTEGER, expires INTEGER NOT NULL, tries INTEGER NOT NULL,
+                    PRIMARY KEY (chat,sender)
+                );
+                CREATE TABLE IF NOT EXISTS admin_updates (
+                    id INTEGER PRIMARY KEY, seen INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS admin_attempts (attempted INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS admin_totp (id INTEGER PRIMARY KEY CHECK(id=1), high_step INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS admin_vouchers (
+                    digest TEXT PRIMARY KEY, issued INTEGER NOT NULL, expires INTEGER NOT NULL,
+                    redeemed INTEGER, paid_until TEXT
+                );
+            """)
+
+    @contextmanager
+    def _transaction(self):
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn

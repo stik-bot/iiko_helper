@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message, Update
 
 from app.config import Settings
-from app.services.reserve_access import OTP, ReserveIssuer
+from app.services.reserve_access import OTP, VoucherService, VoucherStoreUnavailable
 
 
 router = Router(name="authorized-reserve")
@@ -48,7 +48,7 @@ def reserve_message(message: Message, settings: Settings) -> bool:
 @router.message(reserve_message)
 async def reserve_reply(
     message: Message, event_update: Update, settings: Settings,
-    reserve_issuer: ReserveIssuer | None = None,
+    reserve_issuer: VoucherService | None = None,
 ) -> None:
     sender = message.from_user
     if (reserve_issuer is None or sender is None or sender.is_bot or message.chat.type != "private"
@@ -84,7 +84,7 @@ async def reserve_reply(
             await message.answer("Подтверждение не принято.")
         elif result.status == "limited":
             await message.answer("Выпуск временно ограничен.")
-    except sqlite3.Error:
+    except (sqlite3.Error, VoucherStoreUnavailable):
         await message.answer("Резервный выпуск временно недоступен.")
     except TelegramAPIError:
         # An uncertain delivery must not cause the same credential to be sent again.

@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from pathlib import Path
 import sqlite3
 
 from aiohttp import ClientSession, web
@@ -20,7 +19,8 @@ from app.handlers.reserve import router as reserve_router
 from app.knowledge_base import KnowledgeBase
 from app.services.gemini_service import GeminiService
 from app.services.payment_access import PaymentAccessService
-from app.services.reserve_access import VOUCHER_PREFIX, ReserveIssuer, decode_secret
+from app.services.reserve_access import VOUCHER_PREFIX, VoucherStoreUnavailable, decode_secret
+from app.services.reserve_postgres import PostgresReserveIssuer
 
 
 def configure_logging(settings: Settings) -> None:
@@ -82,7 +82,7 @@ async def payment_activate_handler(request: web.Request) -> web.Response:
         issuer = request.app.get("reserve_issuer")
         try:
             paid_until = await asyncio.to_thread(issuer.redeem, code.upper()) if issuer else None
-        except sqlite3.Error:
+        except (sqlite3.Error, VoucherStoreUnavailable):
             return json_response({"ok": False, "message": "Активация временно недоступна."}, status=503)
         if not paid_until:
             return json_response({"ok": False, "message": "Ваучер недействителен или уже использован."}, status=400)
@@ -118,12 +118,14 @@ class ReserveWebhookHandler(SimpleRequestHandler):
 def build_webhook_handler(bot: Bot, dispatcher: Dispatcher, settings: Settings) -> SimpleRequestHandler:
     secret = configured_webhook_secret(settings)
     totp_secret = decode_secret(settings.payment_reserve_totp_secret)
-    path = Path(settings.payment_reserve_db_path)
     issuer = None
-    if secret and totp_secret and configured_selector(settings) and path.is_absolute():
-        issuer = ReserveIssuer(path, totp_secret)
+    if secret and totp_secret and configured_selector(settings) and settings.payment_reserve_dsn.strip():
+        try:
+            issuer = PostgresReserveIssuer(settings.payment_reserve_dsn, totp_secret)
+        except VoucherStoreUnavailable:
+            logging.getLogger(__name__).warning("Administrator vouchers disabled: PostgreSQL storage unavailable.")
     return ReserveWebhookHandler(
-        dispatcher=dispatcher, bot=bot, secret_token=secret if issuer is not None else None,
+        dispatcher=dispatcher, bot=bot, secret_token=secret,
         reserve_issuer=issuer,
     )
 
@@ -184,7 +186,7 @@ async def run_render_service(settings: Settings) -> None:
     app["settings"] = settings
     app["payment_access_service"] = payment_access_service
 
-    webhook_handler = build_webhook_handler(bot, dispatcher, settings)
+    webhook_handler = await asyncio.to_thread(build_webhook_handler, bot, dispatcher, settings)
     if webhook_handler.data['reserve_issuer'] is not None:
         app['reserve_issuer'] = webhook_handler.data['reserve_issuer']
     webhook_handler.register(app, path=settings.webhook_path)

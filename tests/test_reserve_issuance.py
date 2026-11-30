@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNNER = None
 TEST_SELECTOR = "Fixture_Activation"
 TEST_SECRET = "fixture-webhook-proof-invalid-in-production"
+TEST_DSN = "postgresql://fixture:synthetic@fixture.invalid/vouchers"
 RFC_TEST_KEY = b"12345678901234567890"
 TEST_BOT_TOKEN = "123456:synthetic-bot-token-for-offline-tests"
 
@@ -86,7 +87,11 @@ class ReserveTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="vedavector-reserve-case-")
         self.addCleanup(temp.cleanup)
         db = Path(temp.name) / "synthetic-reserve.sqlite3"
-        self.settings = replace(type(self).settings, storage_dir=db.parent, payment_reserve_db_path=str(db))
+        from app.services.reserve_access import ReserveIssuer
+        self.settings = replace(type(self).settings, storage_dir=db.parent, payment_reserve_dsn=TEST_DSN)
+        patcher = patch.object(self.module, "PostgresReserveIssuer", side_effect=lambda _dsn, secret: ReserveIssuer(db, secret))
+        self.store_factory = patcher.start()
+        self.addCleanup(patcher.stop)
         self.bot.session.calls.clear()
         self.webhook = self.module.build_webhook_handler(self.bot, self.dispatcher, self.settings)
         self.webhook.handle_in_background = False
@@ -215,13 +220,13 @@ class ReserveTests(unittest.TestCase):
         for changes in (
             {"telegram_webhook_secret": ""},
             {"payment_reserve_totp_secret": ""},
-            {"payment_reserve_db_path": ""},
+            {"payment_reserve_dsn": ""},
             {"payment_reserve_selector": ""},
         ):
             disabled = self.module.build_webhook_handler(self.bot, self.dispatcher, replace(self.settings, **changes))
             disabled.handle_in_background = False
             self.assertIsNone(disabled.data["reserve_issuer"])
-            self.assertIsNone(disabled.secret_token)
+            self.assertEqual(disabled.secret_token, None if "telegram_webhook_secret" in changes else TEST_SECRET)
             self.receive(self.payload("/" + TEST_SELECTOR), handler=disabled)
         run(self.dispatcher.feed_update(self.bot, Update.model_validate(
             self.payload("/" + TEST_SELECTOR), context={"bot":self.bot})))
@@ -294,6 +299,24 @@ class ReserveTests(unittest.TestCase):
                 self.assertIn(command, listing)
         self.assertFalse(any(call.__api_method__ == "setMyCommands" for call in self.bot.session.calls))
 
+    def test_unavailable_postgres_keeps_public_help_and_never_falls_back(self):
+        from app.services.reserve_access import VoucherStoreUnavailable
+
+        self.store_factory.side_effect = VoucherStoreUnavailable("fixture unavailable")
+        with self.assertLogs("bot", level="WARNING") as warning:
+            disabled = self.module.build_webhook_handler(self.bot, self.dispatcher, self.settings)
+        self.assertNotIn(TEST_DSN, "\n".join(warning.output))
+        disabled.handle_in_background = False
+        self.assertIsNone(disabled.data["reserve_issuer"])
+        self.assertEqual(disabled.secret_token, TEST_SECRET)
+        unsigned = WebRequest(self.payload("/" + TEST_SELECTOR), "")
+        self.assertEqual(run(disabled.handle(unsigned)).status, 401)
+        self.assertEqual(unsigned.reads, 0)
+        self.receive(self.payload("/" + TEST_SELECTOR), handler=disabled)
+        self.receive(self.payload("/help"), handler=disabled)
+        self.assertEqual(len(self.messages()), 1)
+        self.assertIn("/sources", self.messages()[0].text)
+
     def test_atomic_compatible_redeem_expiry_and_legacy_payment(self):
         self.start_chat()
         self.receive(self.payload(self.confirmation(self.otp())))
@@ -320,11 +343,15 @@ class ReserveTests(unittest.TestCase):
         self.assertEqual(run(redeem(expiring)).status, 400)
         self.assertEqual(run(redeem("AV-" + "F" * 32)).status, 400)
 
-        old = run(self.legacy.issue_access_code(
-            user_id=900, username="", receipt_kind="synthetic", receipt_file_id="fixture-only", price_uzs=10,
-        ))
-        self.assertEqual(run(redeem(old)).status, 200)
-        self.assertEqual(run(redeem(old)).status, 400)
+        from app.services.payment_access import ActivationResult
+        # Leave the existing legacy JSON fixture independent. Exercise the real routing
+        # contract here without replacing files or touching the old store.
+        legacy = AsyncMock(side_effect=[ActivationResult(ok=True, paid_until_iso="fixture"),
+                                       ActivationResult(ok=False, message="fixture")])
+        app["payment_access_service"] = SimpleNamespace(activate_code=legacy)
+        self.assertEqual(run(redeem("VV-TESTONLY")).status, 200)
+        self.assertEqual(run(redeem("VV-TESTONLY")).status, 400)
+        self.assertEqual([call.args for call in legacy.await_args_list], [("VV-TESTONLY",)] * 2)
 
 
 if __name__ == "__main__":
