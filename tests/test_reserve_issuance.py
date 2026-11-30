@@ -176,6 +176,38 @@ class ReserveTests(unittest.TestCase):
         self.assertEqual(registered.__api_method__, "setWebhook")
         self.assertEqual(registered.secret_token, TEST_SECRET)
 
+    def test_reply_prompt_confirms_and_keeps_codes_out_of_qa(self):
+        from app.handlers.reserve import VERIFY_PROMPT
+
+        self.start_chat()
+        self.assertTrue(self.messages()[-1].reply_markup.force_reply)
+        model = AsyncMock(return_value="Public answer")
+        parent = self.payload(VERIFY_PROMPT)["message"]
+        parent["from"] = {"id": self.bot.id, "is_bot": True, "first_name": "Fixture bot"}
+        with patch.dict(self.dispatcher.workflow_data, gemini_service=SimpleNamespace(answer_text_question=model)):
+            self.receive(self.payload("bad format", reply_to_message=parent))
+            model.assert_not_awaited()
+            self.assertEqual(self.read_db("SELECT tries FROM admin_sessions"), [(0,)])
+            self.receive(self.payload(self.otp(), reply_to_message=parent))
+            self.voucher()
+            model.assert_not_awaited()
+
+    def test_expired_confirm_gets_guidance_and_new_session_recovers(self):
+        from app.handlers.reserve import VERIFY_CLOSED
+
+        self.start_chat()
+        self.now += 300
+        event = self.payload(self.confirmation(self.otp()))
+        self.receive(event)
+        self.assertEqual(self.messages()[-1].text, VERIFY_CLOSED)
+        count = len(self.messages())
+        self.receive(event)
+        self.assertEqual(len(self.messages()), count)
+        self.assertEqual(self.read_db("SELECT COUNT(*) FROM admin_attempts"), [(0,)])
+        self.start_chat()
+        self.receive(self.payload("/" + TEST_SELECTOR + "@fixture_bot " + self.otp()))
+        self.voucher()
+
     def test_rfc_vector_private_sessions_and_global_totp_replay(self):
         from app.services.reserve_access import ReserveIssuer, fingerprint, totp_at_step
 
@@ -183,17 +215,17 @@ class ReserveTests(unittest.TestCase):
         self.start_chat()
         self.receive(self.payload(self.confirmation(self.otp()), sender=8022))
         self.receive(self.payload(self.confirmation(self.otp()), sender=8011, chat=8022))
-        self.assertEqual(len(self.messages()), 1)
-        self.start_chat(sender=8022)
         self.assertEqual(len(self.messages()), 2)
+        self.start_chat(sender=8022)
+        self.assertEqual(len(self.messages()), 3)
         code_event = self.payload(self.confirmation(self.otp()))
         self.receive(code_event)
         code = self.voucher()
         self.assertEqual(self.messages()[-1].chat_id, 8011)
         self.receive(code_event)
-        self.assertEqual(len(self.messages()), 3)
-        self.receive(self.payload(self.confirmation(self.otp()), sender=8022))
         self.assertEqual(len(self.messages()), 4)
+        self.receive(self.payload(self.confirmation(self.otp()), sender=8022))
+        self.assertEqual(len(self.messages()), 5)
         self.assertNotIn("AV-", self.messages()[-1].text)
         self.assertEqual(self.read_db("SELECT digest,expires FROM admin_vouchers"),
                          [(fingerprint(code), self.now + 600)])

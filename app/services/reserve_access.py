@@ -15,7 +15,7 @@ import sqlite3
 from time import time
 
 
-SESSION_SECONDS = 120
+SESSION_SECONDS = 300
 VOUCHER_SECONDS = 600
 VOUCHER_PREFIX = "AV-"
 MAX_SESSIONS = 64
@@ -93,7 +93,9 @@ class VoucherService:
             session = conn.execute("SELECT expires,tries FROM admin_sessions WHERE chat=? AND sender=?",
                                    (chat,sender)).fetchone()
             if not session or session[0] <= now or session[1] >= MAX_TRIES:
-                return Issuance("ignored")
+                if not self._remember(conn, update_id, now):
+                    return Issuance("ignored")
+                return Issuance("session_closed")
             conn.execute("DELETE FROM admin_attempts WHERE attempted<=?", (now - ATTEMPT_WINDOW,))
             if conn.execute("SELECT COUNT(*) FROM admin_attempts").fetchone()[0] >= MAX_GLOBAL_TRIES:
                 return Issuance("ignored")
