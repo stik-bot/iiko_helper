@@ -11,14 +11,14 @@ import re
 import sqlite3
 import sys
 import tempfile
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = None
-TEST_SELECTOR = "fixture_activation"
+TEST_SELECTOR = "Fixture_Activation"
 TEST_SECRET = "fixture-webhook-proof-invalid-in-production"
 RFC_TEST_KEY = b"12345678901234567890"
 TEST_BOT_TOKEN = "123456:synthetic-bot-token-for-offline-tests"
@@ -115,6 +115,9 @@ class ReserveTests(unittest.TestCase):
     def start_chat(self, **kwargs):
         return self.receive(self.payload("/" + TEST_SELECTOR, **kwargs))
 
+    def confirmation(self, otp):
+        return "/" + TEST_SELECTOR.swapcase() + " " + otp
+
     def otp(self):
         from app.services.reserve_access import TOTP_STEP, totp_at_step
         return totp_at_step(RFC_TEST_KEY, self.now // TOTP_STEP)
@@ -127,7 +130,35 @@ class ReserveTests(unittest.TestCase):
             return conn.execute(sql).fetchall()
 
     def voucher(self):
-        return re.search(r"<code>(AV-[A-F0-9]{32})</code>", self.messages()[-1].text).group(1)
+        message = self.messages()[-1]
+        self.assertIs(message.protect_content, True)
+        return re.search(r"<code>(AV-[A-F0-9]{32})</code>", message.text).group(1)
+
+    def test_mixed_case_config_rejects_public_command_collisions(self):
+        from app.handlers.reserve import configured_selector
+
+        self.assertEqual(configured_selector(self.settings), TEST_SELECTOR)
+        for selector in ("HeLp", "StArT", "SoUrCeS", "pAy"):
+            with self.subTest(selector=selector):
+                self.assertIsNone(configured_selector(replace(self.settings, payment_reserve_selector=selector)))
+
+    def test_explicit_otp_is_consumed_without_intercepting_normal_numbers(self):
+        model = AsyncMock(return_value="Fixture QA reply")
+        service = SimpleNamespace(answer_text_question=model)
+        with patch.dict(self.dispatcher.workflow_data, gemini_service=service):
+            self.receive(self.payload("845172"))
+            self.start_chat()
+            self.receive(self.payload("731695"))
+            self.receive(self.payload(self.confirmation(self.otp()), chat=-81, kind="group"))
+            self.assertEqual(self.read_db("SELECT tries FROM admin_sessions"), [(0,)])
+            disabled_settings = replace(self.settings, payment_reserve_selector="", telegram_webhook_secret="")
+            disabled = self.module.build_webhook_handler(self.bot, self.dispatcher, disabled_settings)
+            disabled.handle_in_background = False
+            with patch.dict(self.dispatcher.workflow_data, settings=disabled_settings):
+                self.receive(self.payload(self.confirmation(self.otp())), handler=disabled)
+                self.receive(self.payload("639527"), handler=disabled)
+        self.assertEqual([call.args[0] for call in model.await_args_list], ["845172", "731695", "639527"])
+        self.assertEqual(self.read_db("SELECT COUNT(*) FROM admin_vouchers"), [(0,)])
 
     def test_webhook_rejects_untrusted_input_before_json(self):
         for secret in ("incorrect", "", chr(255)):
@@ -145,18 +176,18 @@ class ReserveTests(unittest.TestCase):
 
         self.assertEqual(totp_at_step(RFC_TEST_KEY, 59 // 30), "287082")
         self.start_chat()
-        self.receive(self.payload(self.otp(), sender=8022))
-        self.receive(self.payload(self.otp(), sender=8011, chat=8022))
+        self.receive(self.payload(self.confirmation(self.otp()), sender=8022))
+        self.receive(self.payload(self.confirmation(self.otp()), sender=8011, chat=8022))
         self.assertEqual(len(self.messages()), 1)
         self.start_chat(sender=8022)
         self.assertEqual(len(self.messages()), 2)
-        code_event = self.payload(self.otp())
+        code_event = self.payload(self.confirmation(self.otp()))
         self.receive(code_event)
         code = self.voucher()
         self.assertEqual(self.messages()[-1].chat_id, 8011)
         self.receive(code_event)
         self.assertEqual(len(self.messages()), 3)
-        self.receive(self.payload(self.otp(), sender=8022))
+        self.receive(self.payload(self.confirmation(self.otp()), sender=8022))
         self.assertEqual(len(self.messages()), 4)
         self.assertNotIn("AV-", self.messages()[-1].text)
         self.assertEqual(self.read_db("SELECT digest,expires FROM admin_vouchers"),
@@ -166,7 +197,7 @@ class ReserveTests(unittest.TestCase):
         reopened = ReserveIssuer(self.issuer.path, RFC_TEST_KEY, lambda: self.now)
         self.assertEqual(reopened.confirm(8022, 8022, 800, self.otp()).status, "invalid")
         self.now += 30
-        self.receive(self.payload(self.otp(), sender=8022))
+        self.receive(self.payload(self.confirmation(self.otp()), sender=8022))
         self.assertEqual(self.messages()[-1].chat_id, 8022)
         self.assertNotEqual(self.voucher(), code)
 
@@ -175,7 +206,7 @@ class ReserveTests(unittest.TestCase):
 
         proof = self.otp()
         self.start_chat(chat=-30, kind="group")
-        self.receive(self.payload(proof, chat=-30, kind="group"))
+        self.receive(self.payload(self.confirmation(proof), chat=-30, kind="group"))
         self.start_chat(offset=-121)
         self.start_chat(forward_origin={
             "type":"user", "date":int(datetime.now(UTC).timestamp()),
@@ -204,16 +235,16 @@ class ReserveTests(unittest.TestCase):
         bad = next(f"{i:06d}" for i in range(10) if f"{i:06d}" not in {
             reserve.totp_at_step(RFC_TEST_KEY, self.now // 30 + j) for j in (-1, 0, 1)
         })
-        case = self.payload(bad)
+        case = self.payload(self.confirmation(bad))
         self.receive(case)
         self.receive(case)
         self.assertEqual(self.read_db("SELECT tries FROM admin_sessions"), [(1,)])
         for _ in range(2):
-            self.receive(self.payload(bad))
-        self.receive(self.payload(self.otp()))
+            self.receive(self.payload(self.confirmation(bad)))
+        self.receive(self.payload(self.confirmation(self.otp())))
         self.assertEqual(self.read_db("SELECT COUNT(*) FROM admin_vouchers"), [(0,)])
         self.now += reserve.SESSION_SECONDS
-        self.receive(self.payload(self.otp()))
+        self.receive(self.payload(self.confirmation(self.otp())))
         self.assertEqual(self.read_db("SELECT COUNT(*) FROM admin_vouchers"), [(0,)])
 
     def test_global_attempt_budget_and_voucher_volume(self):
@@ -244,7 +275,7 @@ class ReserveTests(unittest.TestCase):
     def test_help_and_public_commands_never_list_selector_or_voucher(self):
         with self.assertLogs("aiogram.event", level="INFO") as log:
             self.start_chat(sender=8011)
-            self.receive(self.payload(self.otp(), sender=8011))
+            self.receive(self.payload(self.confirmation(self.otp()), sender=8011))
             voucher = self.voucher()
             start = len(self.messages())
             for sender in (8011, 8022):
@@ -254,8 +285,8 @@ class ReserveTests(unittest.TestCase):
         self.assertEqual(len(public), 4)
         for message in public:
             for sensitive in (TEST_SELECTOR, voucher, "AV-", self.otp()):
-                self.assertNotIn(sensitive, message.text)
-                self.assertNotIn(sensitive, "\n".join(log.output))
+                self.assertNotIn(sensitive.casefold(), message.text.casefold())
+                self.assertNotIn(sensitive.casefold(), "\n".join(log.output).casefold())
         help_answers = [message.text for message in public if "/sources" in message.text]
         self.assertEqual(len(help_answers), 2)
         for listing in help_answers:
@@ -265,7 +296,7 @@ class ReserveTests(unittest.TestCase):
 
     def test_atomic_compatible_redeem_expiry_and_legacy_payment(self):
         self.start_chat()
-        self.receive(self.payload(self.otp()))
+        self.receive(self.payload(self.confirmation(self.otp())))
         code = self.voucher()
         app = {"payment_access_service":self.legacy, "reserve_issuer":self.issuer}
 
@@ -283,7 +314,7 @@ class ReserveTests(unittest.TestCase):
         self.assertEqual(success.headers["Cache-Control"], "no-store")
         self.now += 30
         self.start_chat(sender=8022)
-        self.receive(self.payload(self.otp(), sender=8022))
+        self.receive(self.payload(self.confirmation(self.otp()), sender=8022))
         expiring = self.voucher()
         self.now += 600
         self.assertEqual(run(redeem(expiring)).status, 400)
