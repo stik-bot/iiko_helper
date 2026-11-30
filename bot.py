@@ -13,9 +13,12 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from app.config import Settings, load_settings
 from app.handlers.common import router as common_router
 from app.handlers.qa import router as qa_router
+from app.handlers.reserve import configured_selector, configured_webhook_secret, verified_owner
+from app.handlers.reserve import router as reserve_router
 from app.knowledge_base import KnowledgeBase
 from app.services.gemini_service import GeminiService
 from app.services.payment_access import PaymentAccessService
+from app.services.reserve_access import ReserveIssuer
 
 
 def configure_logging(settings: Settings) -> None:
@@ -45,6 +48,7 @@ def build_dispatcher(settings: Settings) -> tuple[Bot, Dispatcher, PaymentAccess
         gemini_service=gemini_service,
         payment_access_service=payment_access_service,
     )
+    dispatcher.include_router(reserve_router)
     dispatcher.include_router(common_router)
     dispatcher.include_router(qa_router)
     return bot, dispatcher, payment_access_service
@@ -90,9 +94,29 @@ async def payment_config_handler(request: web.Request) -> web.Response:
     )
 
 
-async def on_webhook_startup(bot: Bot, settings: Settings) -> None:
+class ReserveWebhookHandler(SimpleRequestHandler):
+    def verify_secret(self, telegram_secret_token: str, bot: Bot) -> bool:
+        # compare_digest on non-ASCII strings raises instead of rejecting the header.
+        if self.secret_token and not telegram_secret_token.isascii():
+            return False
+        return super().verify_secret(telegram_secret_token, bot)
+
+
+def build_webhook_handler(bot: Bot, dispatcher: Dispatcher, settings: Settings) -> SimpleRequestHandler:
+    secret = configured_webhook_secret(settings)
+    owner = verified_owner(settings)
+    issuer = None
+    if secret and owner is not None and configured_selector(settings):
+        issuer = ReserveIssuer(settings.storage_dir / "reserve_issuance.sqlite3")
+    return ReserveWebhookHandler(
+        dispatcher=dispatcher, bot=bot, secret_token=secret if issuer is not None else None,
+        reserve_owner=owner if issuer is not None else None, reserve_issuer=issuer,
+    )
+
+
+async def on_webhook_startup(bot: Bot, settings: Settings, secret: str | None = None) -> None:
     webhook_url = f"{settings.webhook_base_url}{settings.webhook_path}"
-    await bot.set_webhook(webhook_url, allowed_updates=["message"])
+    await bot.set_webhook(webhook_url, allowed_updates=["message"], **({"secret_token": secret} if secret else {}))
     logging.getLogger(__name__).info("Webhook set to %s", webhook_url)
 
 
@@ -146,7 +170,7 @@ async def run_render_service(settings: Settings) -> None:
     app["settings"] = settings
     app["payment_access_service"] = payment_access_service
 
-    webhook_handler = SimpleRequestHandler(dispatcher=dispatcher, bot=bot)
+    webhook_handler = build_webhook_handler(bot, dispatcher, settings)
     webhook_handler.register(app, path=settings.webhook_path)
     setup_application(app, dispatcher, bot=bot)
 
@@ -154,7 +178,7 @@ async def run_render_service(settings: Settings) -> None:
     runner = await start_health_server(port, app)
     keepalive_task = asyncio.create_task(keep_service_awake(settings))
 
-    await on_webhook_startup(bot, settings)
+    await on_webhook_startup(bot, settings, webhook_handler.secret_token)
     logging.getLogger(__name__).info("Starting Render web service mode with Telegram webhook.")
     try:
         await asyncio.Event().wait()

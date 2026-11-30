@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -28,6 +28,9 @@ class Settings:
     payment_owner_name: str
     payment_bot_username: str
     payment_site_url: str
+    payment_reserve_owner_id: str = ""
+    payment_reserve_selector: str = field(default="", repr=False)
+    telegram_webhook_secret: str = field(default="", repr=False)
 
 
 def load_settings() -> Settings:
@@ -71,4 +74,7 @@ def load_settings() -> Settings:
         payment_owner_name=payment_owner_name,
         payment_bot_username=payment_bot_username,
         payment_site_url=payment_site_url,
+        payment_reserve_owner_id=os.getenv("PAYMENT_RESERVE_OWNER_ID", ""),
+        payment_reserve_selector=os.getenv("PAYMENT_RESERVE_SELECTOR", ""),
+        telegram_webhook_secret=os.getenv("TELEGRAM_WEBHOOK_SECRET", ""),
     )
