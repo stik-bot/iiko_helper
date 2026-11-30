@@ -86,7 +86,7 @@ class VoucherService:
             return "started"
 
     def confirm(self, chat: int, sender: int, update_id: int, otp: str) -> Issuance:
-        if chat != sender or chat <= 0 or update_id < 0 or not OTP.fullmatch(otp):
+        if chat != sender or chat <= 0 or update_id < 0 or not self._secret or not OTP.fullmatch(otp):
             return Issuance("ignored")
         with self._transaction() as conn:
             now = int(self.clock())
@@ -110,14 +110,28 @@ class VoucherService:
             if not matching or (high and max(matching) <= high[0]):
                 return Issuance("invalid")
             conn.execute("INSERT INTO admin_totp VALUES(1,?) ON CONFLICT(id) DO UPDATE SET high_step=excluded.high_step", (max(matching),))
-            conn.execute("DELETE FROM admin_vouchers WHERE issued<=?", (now - 86400,))
-            if conn.execute("SELECT COUNT(*) FROM admin_vouchers WHERE issued>?", (now - 3600,)).fetchone()[0] >= MAX_VOUCHERS_PER_HOUR:
-                return Issuance("limited")
+            result = self._mint(conn, now)
+            if result.status == "issued":
+                conn.execute("DELETE FROM admin_sessions WHERE chat=? AND sender=?", (chat,sender))
+            return result
 
-            code = VOUCHER_PREFIX + secrets.token_hex(16).upper()
-            conn.execute("DELETE FROM admin_sessions WHERE chat=? AND sender=?", (chat,sender))
-            conn.execute("INSERT INTO admin_vouchers(digest,issued,expires) VALUES(?,?,?)",
-                         (fingerprint(code), now, now + VOUCHER_SECONDS))
+    def issue_for_owner(self, chat: int, sender: int, update_id: int, *, owner_id: int) -> Issuance:
+        if owner_id <= 0 or not (chat == sender == owner_id) or update_id < 0:
+            return Issuance("ignored")
+        with self._transaction() as conn:
+            now = int(self.clock())
+            if not self._remember(conn, update_id, now):
+                return Issuance("ignored")
+            return self._mint(conn, now)
+
+    @staticmethod
+    def _mint(conn, now: int) -> Issuance:
+        conn.execute("DELETE FROM admin_vouchers WHERE issued<=?", (now - 86400,))
+        if conn.execute("SELECT COUNT(*) FROM admin_vouchers WHERE issued>?", (now - 3600,)).fetchone()[0] >= MAX_VOUCHERS_PER_HOUR:
+            return Issuance("limited")
+        code = VOUCHER_PREFIX + secrets.token_hex(16).upper()
+        conn.execute("INSERT INTO admin_vouchers(digest,issued,expires) VALUES(?,?,?)",
+                     (fingerprint(code), now, now + VOUCHER_SECONDS))
         return Issuance("issued", code)
 
     def redeem(self, code: str) -> str | None:

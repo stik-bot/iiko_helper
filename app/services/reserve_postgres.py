@@ -49,7 +49,7 @@ class PostgresQueries:
 
 
 class PostgresReserveIssuer(VoucherService):
-    def __init__(self, dsn: str, secret: bytes, clock=time, *, mode="postgres") -> None:
+    def __init__(self, dsn: str, secret: bytes = b"", clock=time, *, mode="postgres") -> None:
         try:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict

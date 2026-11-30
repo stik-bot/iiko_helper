@@ -14,12 +14,12 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from app.config import Settings, load_settings
 from app.handlers.common import router as common_router
 from app.handlers.qa import router as qa_router
-from app.handlers.reserve import configured_selector, configured_webhook_secret
+from app.handlers.reserve import configured_owner_id, configured_selector, configured_webhook_secret
 from app.handlers.reserve import router as reserve_router
 from app.knowledge_base import KnowledgeBase
 from app.services.gemini_service import GeminiService
 from app.services.payment_access import PaymentAccessService
-from app.services.reserve_access import VOUCHER_PREFIX, VoucherStoreUnavailable, decode_secret
+from app.services.reserve_access import VOUCHER_PREFIX, VoucherStoreUnavailable
 from app.services.reserve_postgres import PostgresReserveIssuer
 
 
@@ -117,12 +117,12 @@ class ReserveWebhookHandler(SimpleRequestHandler):
 
 def build_webhook_handler(bot: Bot, dispatcher: Dispatcher, settings: Settings) -> SimpleRequestHandler:
     secret = configured_webhook_secret(settings)
-    totp_secret = decode_secret(settings.payment_reserve_totp_secret)
+    owner_id = configured_owner_id(settings)
     issuer = None
-    if secret and totp_secret and configured_selector(settings) and settings.payment_reserve_dsn.strip():
+    if secret and owner_id and configured_selector(settings) and settings.payment_reserve_dsn.strip():
         try:
             issuer = PostgresReserveIssuer(
-                settings.payment_reserve_dsn, totp_secret, mode=settings.payment_reserve_db_mode,
+                settings.payment_reserve_dsn, mode=settings.payment_reserve_db_mode,
             )
         except VoucherStoreUnavailable as exc:
             # Only classify known application diagnostics. Never log driver text or config.

@@ -28,7 +28,7 @@ class Settings:
     payment_owner_name: str
     payment_bot_username: str
     payment_site_url: str
-    payment_reserve_totp_secret: str = field(default="", repr=False)
+    payment_reserve_owner_id: str = field(default="", repr=False)
     payment_reserve_dsn: str = field(default="", repr=False)
     payment_reserve_db_mode: str = "postgres"
     payment_reserve_selector: str = field(default="", repr=False)
@@ -76,7 +76,7 @@ def load_settings() -> Settings:
         payment_owner_name=payment_owner_name,
         payment_bot_username=payment_bot_username,
         payment_site_url=payment_site_url,
-        payment_reserve_totp_secret=os.getenv("PAYMENT_RESERVE_TOTP_SECRET", ""),
+        payment_reserve_owner_id=os.getenv("PAYMENT_RESERVE_OWNER_ID", ""),
         payment_reserve_dsn=os.getenv("PAYMENT_RESERVE_DSN", ""),
         payment_reserve_db_mode=os.getenv("PAYMENT_RESERVE_DB_MODE", "postgres").strip(),
         payment_reserve_selector=os.getenv("PAYMENT_RESERVE_SELECTOR", ""),
