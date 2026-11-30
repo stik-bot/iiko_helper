@@ -121,7 +121,9 @@ def build_webhook_handler(bot: Bot, dispatcher: Dispatcher, settings: Settings) 
     issuer = None
     if secret and totp_secret and configured_selector(settings) and settings.payment_reserve_dsn.strip():
         try:
-            issuer = PostgresReserveIssuer(settings.payment_reserve_dsn, totp_secret)
+            issuer = PostgresReserveIssuer(
+                settings.payment_reserve_dsn, totp_secret, mode=settings.payment_reserve_db_mode,
+            )
         except VoucherStoreUnavailable:
             logging.getLogger(__name__).warning("Administrator vouchers disabled: PostgreSQL storage unavailable.")
     return ReserveWebhookHandler(

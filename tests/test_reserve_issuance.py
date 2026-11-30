@@ -89,7 +89,7 @@ class ReserveTests(unittest.TestCase):
         db = Path(temp.name) / "synthetic-reserve.sqlite3"
         from app.services.reserve_access import ReserveIssuer
         self.settings = replace(type(self).settings, storage_dir=db.parent, payment_reserve_dsn=TEST_DSN)
-        patcher = patch.object(self.module, "PostgresReserveIssuer", side_effect=lambda _dsn, secret: ReserveIssuer(db, secret))
+        patcher = patch.object(self.module, "PostgresReserveIssuer", side_effect=lambda _dsn, secret, **_kwargs: ReserveIssuer(db, secret))
         self.store_factory = patcher.start()
         self.addCleanup(patcher.stop)
         self.bot.session.calls.clear()

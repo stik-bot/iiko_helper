@@ -167,6 +167,16 @@ TOTP и текст команды не логируются. Администр�
 python -I -B -S tests/test_reserve_issuance.py
 ```
 
+По умолчанию `PAYMENT_RESERVE_DB_MODE=postgres` требует `fsync=on`.
+Для уже проверенной БД на Neon AWS задайте `PAYMENT_RESERVE_DB_MODE=neon`
+и прямой endpoint `ep-….<region>.aws.neon.tech` без `-pooler`. Режим
+требует сервер PostgreSQL 18 или новее, libpq 16 или новее, SNI, системные
+корневые сертификаты и TLS `verify-full`. Для этой ветки WAL долговечен
+благодаря Safekeepers, поэтому локальный `fsync` compute не используется
+как критерий. Проверки `synchronous_commit=on`, схемы, постоянных таблиц
+и прав сохраняются. [Хранилище Neon](https://neon.com/storage)
+[Проверка TLS Neon](https://neon.com/docs/connect/connect-securely)
+
 Офлайн-проверка адаптера с заглушкой драйвера:
 
 ```powershell

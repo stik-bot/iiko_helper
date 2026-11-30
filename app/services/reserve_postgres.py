@@ -9,6 +9,7 @@ from app.services.reserve_access import VoucherService, VoucherStoreUnavailable
 
 
 SCHEMA = "vedavector_vouchers"
+NEON_HOST = re.compile(r"ep-[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+\.aws\.neon\.tech")
 PARAMETERS = frozenset(("host", "port", "dbname", "user", "password", "sslmode", "sslrootcert", "channel_binding"))
 OPERATIONS = {
     "admin_store": ("SELECT", "UPDATE"),
@@ -20,13 +21,21 @@ OPERATIONS = {
 }
 
 
-def read_parameters(dsn, parse):
+def read_parameters(dsn, parse, *, mode="postgres"):
     parameters = parse(dsn)
     host = parameters.get("host", "")
     if (set(parameters) - PARAMETERS or not re.fullmatch(r"[A-Za-z0-9_.:-]+", host)
             or any(not parameters.get(key) for key in ("dbname", "user", "password"))
             or parameters.get("sslmode", "verify-full") != "verify-full"):
         raise VoucherStoreUnavailable("Invalid PostgreSQL voucher store configuration")
+    if mode == "neon":
+        host = host.lower()
+        if (not NEON_HOST.fullmatch(host) or "-pooler" in host.split(".", 1)[0]
+                or parameters.get("sslrootcert", "system") != "system"):
+            raise VoucherStoreUnavailable("Invalid direct Neon voucher store configuration")
+        return parameters | {"host": host, "sslrootcert": "system", "sslsni": "1"}
+    if mode != "postgres":
+        raise VoucherStoreUnavailable("Invalid PostgreSQL voucher storage mode")
     return parameters
 
 
@@ -40,12 +49,14 @@ class PostgresQueries:
 
 
 class PostgresReserveIssuer(VoucherService):
-    def __init__(self, dsn: str, secret: bytes, clock=time) -> None:
+    def __init__(self, dsn: str, secret: bytes, clock=time, *, mode="postgres") -> None:
         try:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict
 
-            self._parameters = read_parameters(dsn, conninfo_to_dict)
+            self._parameters = read_parameters(dsn, conninfo_to_dict, mode=mode)
+            if mode == "neon" and psycopg.pq.version() < 160000:
+                raise VoucherStoreUnavailable("Neon voucher storage requires system CA support in libpq")
         except (ImportError, ValueError):
             raise VoucherStoreUnavailable("PostgreSQL voucher configuration or driver unavailable") from None
         except VoucherStoreUnavailable:
@@ -57,21 +68,23 @@ class PostgresReserveIssuer(VoucherService):
         self._secret = secret
         self.clock = clock
         with self._transaction() as conn:
-            self._check_schema(conn)
+            self._check_schema(conn, neon=(mode == "neon"))
 
     @staticmethod
-    def _check_schema(conn):
+    def _check_schema(conn, *, neon):
         rules = [(f"{SCHEMA}.{table}", operation) for table, operations in OPERATIONS.items()
                  for operation in operations]
         names, operations = map(list, zip(*rules))
         ready = conn.execute("""
-            SELECT pg_catalog.current_setting('fsync') = 'on'
+            SELECT CASE WHEN ? THEN pg_catalog.current_setting('server_version_num')::integer >= 180000
+                        ELSE pg_catalog.current_setting('fsync') = 'on' END
+                AND pg_catalog.current_setting('synchronous_commit') = 'on'
                 AND pg_catalog.has_schema_privilege(?, 'USAGE')
                 AND COALESCE(bool_and(c.oid IS NOT NULL AND c.relkind='r' AND c.relpersistence='p'
                       AND pg_catalog.has_table_privilege(c.oid, rules.operation)), false)
             FROM unnest(?::text[], ?::text[]) AS rules(name, operation)
             LEFT JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(rules.name)
-        """, (SCHEMA, names, operations)).fetchone()
+        """, (neon, SCHEMA, names, operations)).fetchone()
         if ready != (True,):
             raise VoucherStoreUnavailable("Persistent PostgreSQL voucher schema or privileges unavailable")
 
